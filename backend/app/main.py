@@ -1,9 +1,15 @@
 """FastAPI application factory for the DocFlow API."""
 
+import logging
+
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.v1.router import api_router
@@ -23,8 +29,10 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=f"{settings.APP_NAME} API",
         version="0.1.0",
-        # Interactive docs are disabled in production to reduce surface area.
-        docs_url=None if settings.is_production else "/docs",
+        # The built-in docs route is always disabled: it loads Swagger UI from a
+        # public CDN, which the Content-Security-Policy refuses (correctly). A
+        # self-hosted equivalent is registered below for non-production.
+        docs_url=None,
         redoc_url=None,
         openapi_url=None if settings.is_production else "/openapi.json",
         lifespan=lifespan,
@@ -47,7 +55,62 @@ def create_app() -> FastAPI:
 
     register_exception_handlers(app)
     app.include_router(api_router, prefix=settings.API_V1_PREFIX)
+
+    if not settings.is_production:
+        _mount_self_hosted_docs(app)
+
     return app
+
+
+# A minimal inline favicon, so the docs page makes no external request at all.
+_FAVICON_DATA_URI = (
+    "data:image/svg+xml,"
+    "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
+    "%3Crect width='32' height='32' rx='6' fill='%231a4fa0'/%3E"
+    "%3Ctext x='16' y='23' font-family='sans-serif' font-size='20' "
+    "font-weight='bold' fill='white' text-anchor='middle'%3ED%3C/text%3E%3C/svg%3E"
+)
+
+
+def _mount_self_hosted_docs(app: FastAPI) -> None:
+    """Serve Swagger UI from local assets, never from a CDN.
+
+    Two reasons this is self-hosted rather than CDN-allowlisted:
+
+      * A CDN entry in the CSP grants a third party script execution on this
+        API's own origin. That is a poor trade for a developer convenience, and
+        it would be one more supply chain to trust.
+      * It works offline and cannot break because someone else changed a URL.
+
+    Not mounted in production at all, so neither the assets nor the relaxed CSP
+    that permits them exist on a production deployment.
+    """
+    static_dir = Path(__file__).parent / "static"
+    assets = static_dir / "docs"
+
+    if not (assets / "swagger-ui-bundle.js").exists():
+        # Missing assets should be a visible warning, not a blank page.
+        logging.getLogger(__name__).warning(
+            "Swagger UI assets are missing from %s; the docs page is disabled. "
+            "See app/static/docs/README.md for how to restore them.",
+            assets,
+        )
+        return
+
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+    @app.get("/docs", include_in_schema=False)
+    async def swagger_ui() -> HTMLResponse:
+        return get_swagger_ui_html(
+            openapi_url=app.openapi_url or "/openapi.json",
+            title=f"{settings.APP_NAME} API - documentation",
+            swagger_js_url="/static/docs/swagger-ui-bundle.js",
+            swagger_css_url="/static/docs/swagger-ui.css",
+            # FastAPI defaults this to an icon on its own website. That is one
+            # more external request the CSP would refuse, so it is replaced with
+            # an inline mark - the page then loads nothing from anywhere else.
+            swagger_favicon_url=_FAVICON_DATA_URI,
+        )
 
 
 app = create_app()
