@@ -96,7 +96,7 @@ def RateLimit(limit: int, window_seconds: int, bucket: str):
     """
     limiter = FixedWindowLimiter(limit=limit, window_seconds=window_seconds)
 
-    async def dependency(request: Request) -> None:
+    def dependency(request: Request) -> None:
         key = f"{bucket}:{client_identifier(request)}"
         allowed, retry_after = limiter.check(key)
         if not allowed:
@@ -113,7 +113,7 @@ class RateLimitExceeded(Exception):
         super().__init__("Rate limit exceeded")
 
 
-async def rate_limit_exception_handler(
+def rate_limit_exception_handler(
     request: Request, exc: RateLimitExceeded
 ) -> JSONResponse:
     request_id = getattr(request.state, "request_id", "")

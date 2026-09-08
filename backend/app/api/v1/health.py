@@ -18,6 +18,6 @@ class HealthResponse(BaseModel):
 
 
 @router.get("/health", response_model=HealthResponse, summary="Liveness probe")
-async def health() -> HealthResponse:
+def health() -> HealthResponse:
     """Return OK if the process is running and able to serve requests."""
     return HealthResponse(status="ok", timestamp=datetime.now(timezone.utc))

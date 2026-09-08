@@ -18,9 +18,33 @@ import { DOCUMENT_LABELS } from "@/lib/types";
 
 const OTP_LENGTH = 6;
 
+/**
+ * The confirm button must say what the employee actually chose. Labelling the
+ * refusal path "Approve and share" would show someone declining a button that
+ * claims they are approving - unacceptable on a consent interface.
+ */
+function confirmLabel(intent: "grant" | "decline", isWithdrawal: boolean): string {
+  if (intent === "decline") {
+    return isWithdrawal ? "Keep my consent" : "Confirm refusal";
+  }
+  return isWithdrawal ? "Withdraw consent" : "Approve and share";
+}
+
+function actionSummary(intent: "grant" | "decline", isWithdrawal: boolean): string {
+  if (intent === "decline") {
+    return isWithdrawal
+      ? "Your existing consent will be left unchanged."
+      : "No documents will be shared.";
+  }
+  return isWithdrawal
+    ? "Your consent will be withdrawn."
+    : "Only the documents you selected will be shared.";
+}
+
 export function VerifyStep({
   destination,
   scope,
+  intent,
   isWithdrawal,
   sendsRemaining,
   error,
@@ -32,6 +56,8 @@ export function VerifyStep({
 }: {
   destination: string;
   scope: DocumentType[];
+  /** What the employee chose on the previous step. */
+  intent: "grant" | "decline";
   isWithdrawal: boolean;
   sendsRemaining: number | null;
   error: string | null;
@@ -64,7 +90,7 @@ export function VerifyStep({
         <PageTitle>Confirm it&rsquo;s you</PageTitle>
         <Prose>
           We&rsquo;ve emailed a {OTP_LENGTH}-digit code to {destination}. Enter it
-          below to {isWithdrawal ? "withdraw your consent" : "record your decision"}.
+          below to confirm. {actionSummary(intent, isWithdrawal)}
         </Prose>
       </div>
 
@@ -136,7 +162,7 @@ export function VerifyStep({
 
           <div className="mt-5 flex flex-col gap-3 sm:flex-row">
             <Button type="submit" disabled={!complete} busy={busy}>
-              {isWithdrawal ? "Withdraw consent" : "Approve and share"}
+              {confirmLabel(intent, isWithdrawal)}
             </Button>
             <Button variant="secondary" onClick={onBack} disabled={busy}>
               Go back

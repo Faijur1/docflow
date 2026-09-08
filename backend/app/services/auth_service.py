@@ -46,7 +46,12 @@ class RegistrationConflictError(DocFlowError):
 
 @dataclass(frozen=True, slots=True)
 class AuthContext:
-    """The authenticated caller.
+    """The authenticated caller, however they authenticated.
+
+    Two credential types produce this: an API key (a machine) and a session
+    cookie (a person). Downstream code should not care which - except the audit
+    trail, which records actor_type so a person and an integration remain
+    distinguishable after the fact.
 
     Frozen because nothing downstream may ever reassign company_id - that field
     is the tenant boundary for the whole request.
@@ -55,9 +60,18 @@ class AuthContext:
     company_id: UUID
     company_name: str
     company_status: str
-    api_key_id: UUID
-    key_prefix: str
     scopes: frozenset[str]
+    # 'api_client' or 'company_user', matching the actor_type enum.
+    actor_type: str = "api_client"
+    # The acting credential or person. This is what lands in audit_log.actor_id.
+    actor_id: UUID | None = None
+    # Set only on an API-key request.
+    api_key_id: UUID | None = None
+    key_prefix: str | None = None
+    # Set only on a session request.
+    user_id: UUID | None = None
+    user_email: str | None = None
+    role: str | None = None
 
     def has_scope(self, scope: str) -> bool:
         return scope in self.scopes
@@ -263,9 +277,11 @@ class AuthService:
             company_id=UUID(company["id"]),
             company_name=company["legal_name"],
             company_status=company["status"],
+            scopes=frozenset(row.get("scopes") or []),
+            actor_type="api_client",
+            actor_id=UUID(row["id"]),
             api_key_id=UUID(row["id"]),
             key_prefix=prefix,
-            scopes=frozenset(row.get("scopes") or []),
         )
 
     # -------------------------------------------------------------------------

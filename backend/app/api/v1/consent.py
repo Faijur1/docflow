@@ -33,6 +33,15 @@ from app.services.audit_service import AuditService
 from app.services.consent_service import ConsentService
 from app.services.notifications import NotificationSender, get_notification_sender
 
+# NOTE ON `def` RATHER THAN `async def`
+# ------------------------------------
+# These handlers call the Supabase client and (for consent) an HTTP mailer, both
+# of which are synchronous and block. Declared `async def`, that blocking work
+# runs ON the event loop, so one slow database or email call stalls every other
+# request in the process - acutely bad on a single free-tier worker.
+# Declared `def`, FastAPI runs them in a threadpool and the loop stays free.
+# The same applies to dependencies that authenticate, which hash with Argon2.
+
 router = APIRouter()
 
 # Employee-facing endpoints are unauthenticated until the OTP is verified, so
@@ -79,7 +88,7 @@ def _client_ip(request: Request) -> str | None:
     status_code=status.HTTP_201_CREATED,
     summary="Ask an employee for consent on a transfer",
 )
-async def create_consent_request(
+def create_consent_request(
     payload: ConsentRequestCreate,
     request: Request,
     context: Annotated[CurrentCompany, Depends(RequireScope("consents:write"))],
@@ -95,7 +104,7 @@ async def create_consent_request(
         transfer_id=payload.transfer_id,
         requesting_company_id=context.company_id,
         channel=payload.channel,
-        actor_id=context.api_key_id,
+        actor_id=context.actor_id,
         request_id=getattr(request.state, "request_id", None),
     )
 
@@ -114,7 +123,7 @@ async def create_consent_request(
     response_model=ConsentStatusResponse,
     summary="Check consent status for a transfer",
 )
-async def get_consent_status(
+def get_consent_status(
     transfer_id: UUID,
     context: Annotated[CurrentCompany, Depends(RequireScope("consents:read"))],
     service: ConsentDep,
@@ -138,7 +147,7 @@ async def get_consent_status(
     summary="Read the consent notice",
     dependencies=[Depends(limit_consent_read)],
 )
-async def read_consent_notice(
+def read_consent_notice(
     token: TokenPath,
     service: ConsentDep,
 ) -> ConsentNoticeResponse:
@@ -170,7 +179,7 @@ async def read_consent_notice(
     summary="Send a one-time password",
     dependencies=[Depends(limit_otp_send)],
 )
-async def send_consent_otp(
+def send_consent_otp(
     token: TokenPath,
     service: ConsentDep,
 ) -> OtpSendResponse:
@@ -187,7 +196,7 @@ async def send_consent_otp(
     summary="Grant, narrow, or refuse consent",
     dependencies=[Depends(limit_otp_verify)],
 )
-async def submit_consent_decision(
+def submit_consent_decision(
     token: TokenPath,
     payload: ConsentDecisionRequest,
     request: Request,
@@ -232,7 +241,7 @@ async def submit_consent_decision(
     summary="Begin withdrawing consent",
     dependencies=[Depends(limit_withdrawal)],
 )
-async def request_withdrawal(
+def request_withdrawal(
     payload: WithdrawalRequestCreate,
     request: Request,
     service: ConsentDep,

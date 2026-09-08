@@ -26,6 +26,15 @@ from app.services.audit_service import AuditService
 from app.services.connectors import HRSystemConnector, get_connector
 from app.services.transfer_service import TransferService
 
+# NOTE ON `def` RATHER THAN `async def`
+# ------------------------------------
+# These handlers call the Supabase client and (for consent) an HTTP mailer, both
+# of which are synchronous and block. Declared `async def`, that blocking work
+# runs ON the event loop, so one slow database or email call stalls every other
+# request in the process - acutely bad on a single free-tier worker.
+# Declared `def`, FastAPI runs them in a threadpool and the loop stays free.
+# The same applies to dependencies that authenticate, which hash with Argon2.
+
 router = APIRouter()
 
 
@@ -54,7 +63,7 @@ def _request_id(request: Request) -> str | None:
     response_model=list[CompanyDirectoryEntry],
     summary="Find a verified company to transfer from",
 )
-async def lookup_companies(
+def lookup_companies(
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
     service: TransferDep,
     domain: Annotated[str | None, Query(max_length=253)] = None,
@@ -81,7 +90,7 @@ async def lookup_companies(
     status_code=status.HTTP_201_CREATED,
     summary="Create a transfer request",
 )
-async def create_transfer(
+def create_transfer(
     payload: TransferCreateRequest,
     request: Request,
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
@@ -95,7 +104,7 @@ async def create_transfer(
     created = service.create_transfer(
         payload=payload,
         requesting_company_id=context.company_id,
-        actor_id=context.api_key_id,
+        actor_id=context.actor_id,
         request_id=_request_id(request),
     )
     return TransferPublic(
@@ -110,7 +119,7 @@ async def create_transfer(
     response_model=TransferListResponse,
     summary="List this company's transfers",
 )
-async def list_transfers(
+def list_transfers(
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
     service: TransferDep,
     status_filter: Annotated[str | None, Query(alias="status", max_length=32)] = None,
@@ -137,7 +146,7 @@ async def list_transfers(
     response_model=TransferPublic,
     summary="Get one transfer",
 )
-async def get_transfer(
+def get_transfer(
     transfer_id: UUID,
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
     service: TransferDep,
@@ -157,7 +166,7 @@ async def get_transfer(
     response_model=TransferStartResponse,
     summary="Begin releasing documents",
 )
-async def start_transfer(
+def start_transfer(
     transfer_id: UUID,
     request: Request,
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
@@ -174,7 +183,7 @@ async def start_transfer(
         **service.start_transfer(
             transfer_id=transfer_id,
             company_id=context.company_id,
-            actor_id=context.api_key_id,
+            actor_id=context.actor_id,
             request_id=_request_id(request),
         )
     )
@@ -185,7 +194,7 @@ async def start_transfer(
     response_model=TransferPublic,
     summary="Report what was sent or received",
 )
-async def file_receipts(
+def file_receipts(
     transfer_id: UUID,
     payload: DocumentReceiptBatch,
     request: Request,
@@ -203,7 +212,7 @@ async def file_receipts(
         transfer_id=transfer_id,
         company_id=context.company_id,
         receipts=payload.receipts,
-        actor_id=context.api_key_id,
+        actor_id=context.actor_id,
         request_id=_request_id(request),
     )
     return TransferPublic(
@@ -216,7 +225,7 @@ async def file_receipts(
     response_model=TransferPublic,
     summary="Mark a transfer complete",
 )
-async def complete_transfer(
+def complete_transfer(
     transfer_id: UUID,
     request: Request,
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
@@ -226,7 +235,7 @@ async def complete_transfer(
     service.complete_transfer(
         transfer_id=transfer_id,
         company_id=context.company_id,
-        actor_id=context.api_key_id,
+        actor_id=context.actor_id,
         request_id=_request_id(request),
     )
     return TransferPublic(
@@ -239,7 +248,7 @@ async def complete_transfer(
     response_model=TransferPublic,
     summary="Report a transfer failure",
 )
-async def fail_transfer(
+def fail_transfer(
     transfer_id: UUID,
     payload: TransferFailRequest,
     request: Request,
@@ -252,7 +261,7 @@ async def fail_transfer(
         company_id=context.company_id,
         failure_code=payload.failure_code,
         failure_detail=payload.failure_detail,
-        actor_id=context.api_key_id,
+        actor_id=context.actor_id,
         request_id=_request_id(request),
     )
     return TransferPublic(
@@ -265,7 +274,7 @@ async def fail_transfer(
     response_model=TransferPublic,
     summary="Cancel a transfer",
 )
-async def cancel_transfer(
+def cancel_transfer(
     transfer_id: UUID,
     request: Request,
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
@@ -275,7 +284,7 @@ async def cancel_transfer(
     service.cancel_transfer(
         transfer_id=transfer_id,
         company_id=context.company_id,
-        actor_id=context.api_key_id,
+        actor_id=context.actor_id,
         request_id=_request_id(request),
     )
     return TransferPublic(

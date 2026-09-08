@@ -175,5 +175,12 @@ class AuthContextResponse(BaseModel):
     """Describes the credential the current request authenticated with."""
 
     company: CompanyPublic
-    api_key_id: UUID
     scopes: list[str]
+    # 'api_client' or 'company_user'.
+    actor_type: str = "api_client"
+    # Set only when authenticated with an API key.
+    api_key_id: UUID | None = None
+    # Set only when authenticated with a session.
+    user_id: UUID | None = None
+    user_email: str | None = None
+    role: str | None = None

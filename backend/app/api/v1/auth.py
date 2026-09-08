@@ -20,6 +20,15 @@ from app.schemas.auth import (
 )
 from app.services.auth_service import AuthService
 
+# NOTE ON `def` RATHER THAN `async def`
+# ------------------------------------
+# These handlers call the Supabase client and (for consent) an HTTP mailer, both
+# of which are synchronous and block. Declared `async def`, that blocking work
+# runs ON the event loop, so one slow database or email call stalls every other
+# request in the process - acutely bad on a single free-tier worker.
+# Declared `def`, FastAPI runs them in a threadpool and the loop stays free.
+# The same applies to dependencies that authenticate, which hash with Argon2.
+
 router = APIRouter()
 
 
@@ -30,7 +39,7 @@ router = APIRouter()
     summary="Register a company",
     dependencies=[Depends(limit_registration)],
 )
-async def register_company(
+def register_company(
     payload: CompanyRegistrationRequest,
     auth_service: Annotated[AuthService, Depends(get_auth_service)],
 ) -> RegistrationResponse:
@@ -57,7 +66,7 @@ async def register_company(
     summary="Describe the current credential",
     dependencies=[Depends(limit_authentication)],
 )
-async def read_current_context(
+def read_current_context(
     context: CurrentCompany,
     auth_service: Annotated[AuthService, Depends(get_auth_service)],
 ) -> AuthContextResponse:
@@ -65,8 +74,12 @@ async def read_current_context(
     company = auth_service.get_company(context.company_id)
     return AuthContextResponse(
         company=CompanyPublic(**company),
-        api_key_id=context.api_key_id,
         scopes=sorted(context.scopes),
+        actor_type=context.actor_type,
+        api_key_id=context.api_key_id,
+        user_id=context.user_id,
+        user_email=context.user_email,
+        role=context.role,
     )
 
 
@@ -76,7 +89,7 @@ async def read_current_context(
     status_code=status.HTTP_201_CREATED,
     summary="Issue an additional API key",
 )
-async def create_api_key(
+def create_api_key(
     payload: ApiKeyCreateRequest,
     context: Annotated[CurrentCompany, Depends(RequireScope("keys:manage"))],
     auth_service: Annotated[AuthService, Depends(get_auth_service)],
@@ -95,7 +108,7 @@ async def create_api_key(
     response_model=list[ApiKeyPublic],
     summary="List this company's API keys",
 )
-async def list_api_keys(
+def list_api_keys(
     context: Annotated[CurrentCompany, Depends(RequireScope("keys:manage"))],
     auth_service: Annotated[AuthService, Depends(get_auth_service)],
 ) -> list[ApiKeyPublic]:
@@ -108,7 +121,7 @@ async def list_api_keys(
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Revoke an API key",
 )
-async def revoke_api_key(
+def revoke_api_key(
     key_id: UUID,
     context: Annotated[CurrentCompany, Depends(RequireScope("keys:manage"))],
     auth_service: Annotated[AuthService, Depends(get_auth_service)],

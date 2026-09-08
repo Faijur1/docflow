@@ -202,7 +202,50 @@ def _check_transfer_documents(row: dict) -> None:
             _fail(f"transfer_documents_{side}_size_sane")
 
 
+def _check_company_users(row: dict) -> None:
+    email = row.get("email")
+    if not _matches(email, r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$"):
+        _fail("company_users_email_format")
+    if email != email.lower():
+        _fail("company_users_email_lowercase")
+    if not _len_between(row.get("full_name"), 1, 200):
+        _fail("company_users_full_name_len")
+    if not _matches(row.get("password_hash"), r"^\$(2[aby]|argon2i?d?)\$"):
+        _fail("company_users_password_hash_format")
+    attempts = row.get("failed_attempts", 0)
+    if attempts is not None and not 0 <= attempts <= 100:
+        _fail("company_users_failed_attempts_sane")
+
+
+def _check_platform_admins(row: dict) -> None:
+    email = row.get("email")
+    if not _matches(email, r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$"):
+        _fail("platform_admins_email_format")
+    if email != email.lower():
+        _fail("platform_admins_email_lowercase")
+    if not _len_between(row.get("full_name"), 1, 200):
+        _fail("platform_admins_full_name_len")
+    if not _matches(row.get("password_hash"), r"^\$(2[aby]|argon2i?d?)\$"):
+        _fail("platform_admins_password_hash_format")
+
+
+def _check_verification_decisions(row: dict) -> None:
+    decision = row.get("decision")
+    if decision not in ("approved", "rejected", "suspended", "reinstated"):
+        _fail("cvd_decision_allowed", f"decision={decision!r}")
+    # A refusal that cannot be explained is not reviewable.
+    if decision in ("rejected", "suspended"):
+        reason = row.get("reason")
+        if not reason or not 10 <= len(reason) <= 1000:
+            _fail("cvd_reason_required_on_refusal", f"decision={decision!r}")
+    if not isinstance(row.get("evidence", {}), dict):
+        _fail("cvd_evidence_is_object")
+
+
 _RULES = {
+    "company_users": _check_company_users,
+    "platform_admins": _check_platform_admins,
+    "company_verification_decisions": _check_verification_decisions,
     "audit_log": _check_audit_log,
     "consents": _check_consents,
     "transfers": _check_transfers,

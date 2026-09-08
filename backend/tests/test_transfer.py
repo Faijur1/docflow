@@ -50,9 +50,18 @@ class _Query:
         self._op = "select"
         self._payload: dict = {}
         self._columns: list[str] | None = None
+        self._want_count = False
+        self._range: tuple[int, int] | None = None
 
-    def select(self, columns: str = "*", *_a, **_k):
+    def range(self, start: int, end: int):
+        """Inclusive row range, as PostgREST implements it."""
+        self._range = (start, end)
+        return self
+
+    def select(self, columns: str = "*", *_a, count: str | None = None, **_k):
         self._op = "select"
+        # PostgREST returns the total matching-row count alongside the page.
+        self._want_count = count == "exact"
         # Honour the projection like PostgREST does, so a query that selects
         # too many columns fails a test instead of silently over-returning.
         if columns and columns != "*":
@@ -153,18 +162,23 @@ class _Query:
                     self._reconcile(row)
             return _Result(matched)
 
+        total = len(matched)
         projected = [dict(r) for r in matched]
+        if self._range is not None:
+            start, end = self._range
+            projected = projected[start : end + 1]
         if self._columns is not None:
             projected = [
                 {k: v for k, v in row.items() if k in self._columns}
                 for row in projected
             ]
-        return _Result(projected)
+        return _Result(projected, count=total if self._want_count else None)
 
 
 class _Result:
-    def __init__(self, data: list) -> None:
+    def __init__(self, data: list, count: int | None = None) -> None:
         self.data = data
+        self.count = count
 
 
 class StubClient:

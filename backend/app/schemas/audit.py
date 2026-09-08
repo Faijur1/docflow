@@ -83,6 +83,11 @@ class AuditQueryParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     transfer_id: UUID | None = None
+    # Oversight only: narrow to one tenant. Applied inside the query, never as a
+    # post-filter on an already-paginated page - doing that produced empty pages
+    # with a non-null cursor and a page_size that did not match what was asked
+    # for.
+    company_id: UUID | None = None
     # Dotted verb, e.g. 'consent.granted'. Matched exactly, never as a pattern:
     # a caller-supplied LIKE pattern is a cheap way to force a table scan.
     action: Annotated[str | None, Field(default=None, max_length=64,

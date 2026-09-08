@@ -72,6 +72,12 @@ class AuditQueryService:
         """
         limit = min(limit, settings.AUDIT_MAX_PAGE_SIZE)
 
+        # A transfer filter is a claim of access, so it is verified rather than
+        # quietly ignored. Previously a company filtering by a transfer it was
+        # not party to silently received its own entries instead of an answer.
+        if params.transfer_id is not None and not scope.oversight:
+            self._assert_transfer_party(params.transfer_id, scope.company_id)
+
         query = self._db.table("audit_log").select("*")
         query = self._apply_scope(query, scope, params)
         query = self._apply_filters(query, params)
@@ -237,11 +243,9 @@ class AuditQueryService:
         transfer_ids = self._my_transfer_ids(scope.company_id)
 
         if params.transfer_id is not None:
-            # A specific transfer was asked for; party-ship is checked by the
-            # caller, so no further widening is needed.
-            return query.eq("company_id", company_id) if str(
-                params.transfer_id
-            ) not in transfer_ids else query.eq("transfer_id", str(params.transfer_id))
+            # Party-ship was verified in query_trail before we got here, so the
+            # transfer filter alone is the correct and complete scope.
+            return query.eq("transfer_id", str(params.transfer_id))
 
         if transfer_ids:
             clauses = ",".join(
@@ -272,6 +276,10 @@ class AuditQueryService:
 
     @staticmethod
     def _apply_filters(query, params: AuditQueryParams):
+        if params.company_id:
+            # Oversight-only narrowing. In the query, so pagination stays
+            # consistent with what is actually returned.
+            query = query.eq("company_id", str(params.company_id))
         if params.action:
             query = query.eq("action", params.action)
         if params.outcome:

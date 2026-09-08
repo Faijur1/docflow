@@ -225,7 +225,8 @@ export function ConsentFlow({ token }: { token: string }) {
         <VerifyStep
           destination={notice.otp_destination}
           scope={decision === "grant" ? scope : []}
-          isWithdrawal={Boolean(isWithdrawal) && decision === "grant"}
+          intent={decision}
+          isWithdrawal={Boolean(isWithdrawal)}
           sendsRemaining={sendsRemaining}
           error={inlineError}
           busy={busy}

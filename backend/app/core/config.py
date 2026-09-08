@@ -88,6 +88,20 @@ class Settings(BaseSettings):
     # still have this person's data?".
     EMPLOYEE_RETENTION_DAYS: int = Field(default=365, ge=30, le=2555)
 
+    # --- Sessions (company users and platform admins) ---
+    SESSION_COOKIE_NAME: str = "docflow_session"
+    ADMIN_COOKIE_NAME: str = "docflow_admin"
+    SESSION_EXPIRE_MINUTES: int = Field(default=480, ge=5, le=1440)
+    ADMIN_SESSION_EXPIRE_MINUTES: int = Field(default=60, ge=5, le=480)
+    # Secure cookies require HTTPS. Off in local development only; the validator
+    # below refuses to let it stay off in production.
+    COOKIE_SECURE: bool = False
+    # Set when the API and the portal are on different subdomains of one site.
+    COOKIE_DOMAIN: str | None = None
+    # Failed sign-ins before an account is temporarily locked.
+    LOGIN_MAX_ATTEMPTS: int = Field(default=8, ge=3, le=20)
+    LOGIN_LOCKOUT_MINUTES: int = Field(default=15, ge=1, le=1440)
+
     # --- Audit oversight ---
     # Credential for the DPO / regulator view of the audit trail. Deliberately
     # NOT a company API key: no tenant can hold it, and a compromised company
@@ -151,6 +165,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "EMAIL_PROVIDER is 'resend' but RESEND_API_KEY is not set."
             )
+        if self.ENVIRONMENT == "production" and not self.COOKIE_SECURE:
+            # A session cookie without Secure can be sent over plain HTTP, which
+            # is how session hijacking happens.
+            raise ValueError("COOKIE_SECURE must be true in production.")
         return self
 
     @property

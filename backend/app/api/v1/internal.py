@@ -21,6 +21,15 @@ from app.services.audit_service import AuditService
 
 logger = logging.getLogger(__name__)
 
+# NOTE ON `def` RATHER THAN `async def`
+# ------------------------------------
+# These handlers call the Supabase client and (for consent) an HTTP mailer, both
+# of which are synchronous and block. Declared `async def`, that blocking work
+# runs ON the event loop, so one slow database or email call stalls every other
+# request in the process - acutely bad on a single free-tier worker.
+# Declared `def`, FastAPI runs them in a threadpool and the loop stays free.
+# The same applies to dependencies that authenticate, which hash with Argon2.
+
 router = APIRouter()
 
 # The trigger is unauthenticated in the API-key sense, so it gets its own tight
@@ -28,7 +37,7 @@ router = APIRouter()
 limit_sweep_trigger = RateLimit(limit=10, window_seconds=3600, bucket="sweep_trigger")
 
 
-async def require_sweep_token(
+def require_sweep_token(
     request: Request,
     x_sweep_token: Annotated[str | None, Header()] = None,
 ) -> None:
@@ -54,7 +63,7 @@ async def require_sweep_token(
     summary="Run the background sweeps",
     dependencies=[Depends(limit_sweep_trigger), Depends(require_sweep_token)],
 )
-async def run_sweeps(
+def run_sweeps(
     db: Annotated[object, Depends(get_db_client)],
     audit: Annotated[AuditService, Depends(get_audit_service)],
 ) -> dict:

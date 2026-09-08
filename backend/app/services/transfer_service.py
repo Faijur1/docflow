@@ -287,9 +287,12 @@ class TransferService:
         forgotten post-filter returns other tenants' rows; a filter in the query
         cannot be forgotten silently.
         """
+        # Paginate in the QUERY, not in Python. Fetching every row and slicing
+        # afterwards meant `total` was silently capped by PostgREST's maximum
+        # response size, and memory grew with the size of the tenant.
         query = (
             self._db.table("transfers")
-            .select("*")
+            .select("*", count="exact")
             .or_(
                 f"from_company_id.eq.{company_id},to_company_id.eq.{company_id}"
             )
@@ -297,7 +300,12 @@ class TransferService:
         if status:
             query = query.eq("status", status)
 
-        rows = query.order("created_at", desc=True).execute().data
+        result = (
+            query.order("created_at", desc=True)
+            .range(offset, offset + limit - 1)
+            .execute()
+        )
+        rows = result.data
 
         # Defence in depth: assert the tenant filter actually held. If the
         # query builder ever changes behaviour, this fails loudly rather than
@@ -309,8 +317,12 @@ class TransferService:
                 )
                 raise NotFoundError()
 
-        total = len(rows)
-        return rows[offset : offset + limit], total
+        # count="exact" gives the number of rows matching the filter, not just
+        # the number returned on this page.
+        total = getattr(result, "count", None)
+        if total is None:
+            total = len(rows) + offset
+        return rows, total
 
     def get_transfer(self, *, transfer_id: UUID, company_id: UUID) -> dict:
         """Fetch one transfer, enriched with consent state and receipts."""

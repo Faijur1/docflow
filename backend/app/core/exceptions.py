@@ -51,7 +51,7 @@ def _error_response(status_code: int, message: str, request_id: str) -> JSONResp
 
 def register_exception_handlers(app: FastAPI) -> None:
     # Imported here to avoid a circular import at module load.
-    from app.api.deps import AuthenticationError
+    from app.api.deps import AuthenticationError, CsrfError
     from app.core.rate_limit import RateLimitExceeded, rate_limit_exception_handler
 
     app.add_exception_handler(RateLimitExceeded, rate_limit_exception_handler)
@@ -66,6 +66,11 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(DocFlowError)
     async def _domain_error(request: Request, exc: DocFlowError) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
+        return _error_response(exc.status_code, exc.message, request_id)
+
+    @app.exception_handler(CsrfError)
+    def _csrf_error(request: Request, exc: CsrfError) -> JSONResponse:
         request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
         return _error_response(exc.status_code, exc.message, request_id)
 

@@ -37,6 +37,15 @@ from app.services.audit_service import AuditService
 
 logger = logging.getLogger(__name__)
 
+# NOTE ON `def` RATHER THAN `async def`
+# ------------------------------------
+# These handlers call the Supabase client and (for consent) an HTTP mailer, both
+# of which are synchronous and block. Declared `async def`, that blocking work
+# runs ON the event loop, so one slow database or email call stalls every other
+# request in the process - acutely bad on a single free-tier worker.
+# Declared `def`, FastAPI runs them in a threadpool and the loop stays free.
+# The same applies to dependencies that authenticate, which hash with Argon2.
+
 router = APIRouter()
 
 # Chain verification walks entire tables, so it is deliberately expensive to
@@ -53,7 +62,7 @@ def get_audit_query_service(
 QueryDep = Annotated[AuditQueryService, Depends(get_audit_query_service)]
 
 
-async def require_oversight(
+def require_oversight(
     request: Request,
     x_oversight_token: Annotated[str | None, Header()] = None,
 ) -> str:
@@ -106,7 +115,7 @@ def _record_oversight_access(
     response_model=AuditPage,
     summary="Query this company's audit trail",
 )
-async def query_audit_trail(
+def query_audit_trail(
     context: Annotated[CurrentCompany, Depends(RequireScope("audit:read"))],
     service: QueryDep,
     transfer_id: UUID | None = None,
@@ -153,7 +162,7 @@ async def query_audit_trail(
     response_model=list[AuditEntryPublic],
     summary="Full audit history for one transfer",
 )
-async def transfer_audit_trail(
+def transfer_audit_trail(
     transfer_id: UUID,
     context: Annotated[CurrentCompany, Depends(RequireScope("audit:read"))],
     service: QueryDep,
@@ -177,7 +186,7 @@ async def transfer_audit_trail(
     summary="Verify one consent record",
     dependencies=[Depends(limit_verification)],
 )
-async def verify_consent_record(
+def verify_consent_record(
     consent_id: UUID,
     context: Annotated[CurrentCompany, Depends(RequireScope("audit:read"))],
     service: QueryDep,
@@ -207,7 +216,7 @@ async def verify_consent_record(
     summary="Query the full audit trail (oversight)",
     dependencies=[Depends(require_oversight)],
 )
-async def oversight_audit_trail(
+def oversight_audit_trail(
     request: Request,
     service: QueryDep,
     audit: Annotated[AuditService, Depends(get_audit_service)],
@@ -238,6 +247,7 @@ async def oversight_audit_trail(
 
     params = AuditQueryParams(
         transfer_id=transfer_id,
+        company_id=company_id,
         action=action,
         outcome=outcome,
         occurred_from=occurred_from,
@@ -248,11 +258,6 @@ async def oversight_audit_trail(
     entries, next_cursor, has_more = service.query_trail(
         scope=AuditScope(oversight=True), params=params, limit=limit
     )
-
-    # An oversight caller may narrow to one tenant; this is a convenience
-    # filter, not a security boundary - the scope above is already unrestricted.
-    if company_id is not None:
-        entries = [e for e in entries if e.get("company_id") == str(company_id)]
 
     return AuditPageOversight(
         entries=entries,
@@ -269,7 +274,7 @@ async def oversight_audit_trail(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_oversight), Depends(limit_verification)],
 )
-async def verify_chains(
+def verify_chains(
     request: Request,
     service: QueryDep,
     audit: Annotated[AuditService, Depends(get_audit_service)],
