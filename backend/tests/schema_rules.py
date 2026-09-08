@@ -1,0 +1,228 @@
+"""CHECK constraints from the migrations, enforced in the test stubs.
+
+WHY THIS EXISTS
+---------------
+A stub that accepts any dict lets code write rows the real database would
+reject. That gap hid a live bug for four build steps: seven audit_log writes
+supplied no actor_id, violating audit_log_actor_identified. Every test passed,
+because the stub did not care - and the failure only surfaced against a real
+PostgreSQL instance, where AuditService swallowed the error by design and the
+audit trail silently lost most of its entries.
+
+So the stubs now validate every insert and update against the same constraints
+the schema declares. A row the database would refuse raises CheckViolation here,
+and the test fails where the bug is written rather than in staging.
+
+WHEN YOU ADD A CONSTRAINT TO A MIGRATION, ADD IT HERE TOO. These rules are a
+mirror, and a mirror that drifts is worse than no mirror at all - the migration
+file is always the source of truth.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+# Values a trigger fills in, so a stub insert legitimately arrives without them.
+_TRIGGER_SUPPLIED = {"prev_hash", "record_hash", "seq"}
+
+
+class CheckViolation(Exception):
+    """Raised when a row would violate a CHECK constraint (SQLSTATE 23514)."""
+
+
+# Every violation is recorded here as well as raised, because raising alone is
+# not enough: AuditService deliberately swallows write failures so that a broken
+# audit backend cannot block consent. That is correct in production and blinding
+# in tests - it is exactly how the missing-actor_id bug survived four build
+# steps. A conftest fixture fails any test that leaves this list non-empty, so a
+# swallowed violation still breaks the build.
+VIOLATIONS: list[str] = []
+
+
+def _fail(constraint: str, detail: str = "") -> None:
+    message = (
+        f'new row violates check constraint "{constraint}"'
+        + (f" - {detail}" if detail else "")
+    )
+    VIOLATIONS.append(message)
+    raise CheckViolation(message)
+
+
+def _matches(value: Any, pattern: str) -> bool:
+    return isinstance(value, str) and re.match(pattern, value) is not None
+
+
+def _len_between(value: Any, low: int, high: int) -> bool:
+    return isinstance(value, str) and low <= len(value) <= high
+
+
+# -----------------------------------------------------------------------------
+# Per-table rules, mirroring the migrations
+# -----------------------------------------------------------------------------
+
+
+def _check_audit_log(row: dict) -> None:
+    # 0006: audit_log_actor_identified - the constraint the live bug violated.
+    if row.get("actor_type") != "system" and row.get("actor_id") is None:
+        _fail(
+            "audit_log_actor_identified",
+            f"actor_type={row.get('actor_type')!r} requires an actor_id "
+            f"(action={row.get('action')!r})",
+        )
+    if not _matches(row.get("action"), r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$"):
+        _fail("audit_log_action_format", f"action={row.get('action')!r}")
+    if not _matches(row.get("entity_type"), r"^[a-z][a-z0-9_]*$"):
+        _fail("audit_log_entity_type_format", f"entity_type={row.get('entity_type')!r}")
+    if row.get("outcome", "success") not in ("success", "failure", "denied"):
+        _fail("audit_log_outcome_allowed", f"outcome={row.get('outcome')!r}")
+
+    metadata = row.get("metadata", {})
+    if not isinstance(metadata, dict):
+        _fail("audit_log_metadata_is_object")
+    if len(json.dumps(metadata, default=str)) > 8192:
+        _fail("audit_log_metadata_size")
+
+    ua = row.get("user_agent")
+    if ua is not None and len(ua) > 512:
+        _fail("audit_log_user_agent_len")
+
+
+def _check_consents(row: dict) -> None:
+    scope = row.get("scope_documents")
+    if not isinstance(scope, list) or not 1 <= len(scope) <= 20:
+        _fail("consents_scope_non_empty")
+    if any(d is None for d in scope):
+        _fail("consents_scope_no_nulls")
+    if not _matches(row.get("consent_text_version"), r"^v[0-9]+\.[0-9]+\.[0-9]+$"):
+        _fail("consents_text_version_format")
+    if not _len_between(row.get("consent_text"), 20, 20000):
+        _fail("consents_text_present")
+    if not _matches(row.get("consent_language", "en"), r"^[a-z]{2}(-[A-Za-z0-9]{2,8})?$"):
+        _fail("consents_language_format")
+    # (kind = 'withdrawal') = (supersedes_id IS NOT NULL)
+    if (row.get("kind") == "withdrawal") != (row.get("supersedes_id") is not None):
+        _fail("consents_supersedes_consistency")
+
+
+def _check_transfers(row: dict) -> None:
+    if (
+        row.get("from_company_id")
+        and row.get("from_company_id") == row.get("to_company_id")
+    ):
+        _fail("transfers_distinct_companies")
+    docs = row.get("requested_documents")
+    if docs is not None and (not isinstance(docs, list) or not 1 <= len(docs) <= 20):
+        _fail("transfers_documents_non_empty")
+    metadata = row.get("metadata", {})
+    if not isinstance(metadata, dict):
+        _fail("transfers_metadata_is_object")
+    # failure detail belongs only on failures
+    if row.get("status") != "failed" and (
+        row.get("failure_code") is not None or row.get("failure_detail") is not None
+    ):
+        _fail("transfers_failure_consistency", f"status={row.get('status')!r}")
+    key = row.get("idempotency_key")
+    if key is not None and not 8 <= len(key) <= 128:
+        _fail("transfers_idempotency_key_len")
+
+
+def _check_companies(row: dict) -> None:
+    if not _len_between(row.get("legal_name"), 2, 250):
+        _fail("companies_legal_name_len")
+    email = row.get("contact_email")
+    if not _matches(email, r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$"):
+        _fail("companies_contact_email_format")
+    if email != email.lower():
+        _fail("companies_contact_email_lowercase")
+    # (status = 'verified') = (verified_at IS NOT NULL)
+    if (row.get("status") == "verified") != (row.get("verified_at") is not None):
+        _fail("companies_verified_consistency", f"status={row.get('status')!r}")
+
+
+def _check_employees_ref(row: dict) -> None:
+    if row.get("redacted_at") is not None:
+        # 0010: a redacted row must actually be redacted
+        if (
+            row.get("full_name") != "[erased]"
+            or not str(row.get("email", "")).endswith("@erased.invalid")
+            or row.get("phone") is not None
+            or row.get("phone_hash") is not None
+            or row.get("employee_code") is not None
+        ):
+            _fail("employees_ref_redaction_is_complete")
+        return
+
+    if not _len_between(row.get("full_name"), 1, 200):
+        _fail("employees_ref_full_name_len")
+    email = row.get("email")
+    if not _matches(email, r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$"):
+        _fail("employees_ref_email_format")
+    if email != email.lower():
+        _fail("employees_ref_email_lowercase")
+    if not _matches(row.get("email_hash"), r"^[a-f0-9]{64}$"):
+        _fail("employees_ref_email_hash_format")
+    phone, phone_hash = row.get("phone"), row.get("phone_hash")
+    if phone is not None and not _matches(phone, r"^\+[1-9][0-9]{7,14}$"):
+        _fail("employees_ref_phone_format")
+    if (phone is None) != (phone_hash is None):
+        _fail("employees_ref_phone_hash_paired")
+
+
+def _check_company_api_keys(row: dict) -> None:
+    if not _len_between(row.get("name"), 1, 100):
+        _fail("company_api_keys_name_len")
+    if not _matches(row.get("key_prefix"), r"^dfk_(live|test)_[A-Za-z0-9]{8}$"):
+        _fail("company_api_keys_prefix_format")
+    if not _matches(row.get("key_hash"), r"^\$(2[aby]|argon2i?d?)\$"):
+        _fail("company_api_keys_hash_format")
+
+
+def _check_consent_tokens(row: dict) -> None:
+    if not _matches(row.get("token_hash"), r"^[a-f0-9]{64}$"):
+        _fail("consent_tokens_token_hash_format")
+    otp_hash = row.get("otp_hash")
+    if otp_hash is not None:
+        if not _matches(otp_hash, r"^[a-f0-9]{64}$"):
+            _fail("consent_tokens_otp_hash_format")
+        if row.get("otp_channel") is None or row.get("otp_expires_at") is None:
+            _fail("consent_tokens_otp_complete")
+    if row.get("consumed_at") is not None and row.get("invalidated_at") is not None:
+        _fail("consent_tokens_terminal_state_exclusive")
+
+
+def _check_transfer_documents(row: dict) -> None:
+    for side in ("sender", "receiver"):
+        checksum = row.get(f"{side}_checksum")
+        if checksum is not None and not _matches(checksum, r"^[a-f0-9]{64}$"):
+            _fail(f"transfer_documents_{side}_checksum_format")
+        size = row.get(f"{side}_size_bytes")
+        if size is not None and not 0 < size <= 104857600:
+            _fail(f"transfer_documents_{side}_size_sane")
+
+
+_RULES = {
+    "audit_log": _check_audit_log,
+    "consents": _check_consents,
+    "transfers": _check_transfers,
+    "companies": _check_companies,
+    "employees_ref": _check_employees_ref,
+    "company_api_keys": _check_company_api_keys,
+    "consent_tokens": _check_consent_tokens,
+    "transfer_documents": _check_transfer_documents,
+}
+
+
+def enforce(table: str, row: dict) -> None:
+    """Validate a complete row against its table's CHECK constraints.
+
+    Call on INSERT with the row, and on UPDATE with the merged result - a
+    constraint applies to the row after the write, not to the changed columns.
+    Rows assembled by test fixtures rather than by application code may omit
+    trigger-supplied columns; those are not checked.
+    """
+    rule = _RULES.get(table)
+    if rule is None:
+        return
+    rule({k: v for k, v in row.items() if k not in _TRIGGER_SUPPLIED})

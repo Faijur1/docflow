@@ -1,0 +1,283 @@
+"""Transfer endpoints.
+
+Every endpoint here is authenticated with an API key and tenant-scoped. The
+authenticated company_id is never accepted from the request - it comes from the
+credential, and the service checks it against the transfer's two parties.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, Request, status
+
+from app.api.deps import CurrentCompany, RequireScope, get_audit_service, get_db_client
+from app.schemas.transfer import (
+    CompanyDirectoryEntry,
+    DocumentReceiptBatch,
+    TransferCreateRequest,
+    TransferFailRequest,
+    TransferListResponse,
+    TransferPublic,
+    TransferStartResponse,
+)
+from app.services.audit_service import AuditService
+from app.services.connectors import HRSystemConnector, get_connector
+from app.services.transfer_service import TransferService
+
+router = APIRouter()
+
+
+def get_transfer_service(
+    db: Annotated[object, Depends(get_db_client)],
+    audit: Annotated[AuditService, Depends(get_audit_service)],
+    connector: Annotated[HRSystemConnector, Depends(get_connector)],
+) -> TransferService:
+    return TransferService(db, audit, connector)
+
+
+TransferDep = Annotated[TransferService, Depends(get_transfer_service)]
+
+
+def _request_id(request: Request) -> str | None:
+    return getattr(request.state, "request_id", None)
+
+
+# -----------------------------------------------------------------------------
+# Directory
+# -----------------------------------------------------------------------------
+
+
+@router.get(
+    "/companies/lookup",
+    response_model=list[CompanyDirectoryEntry],
+    summary="Find a verified company to transfer from",
+)
+async def lookup_companies(
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
+    service: TransferDep,
+    domain: Annotated[str | None, Query(max_length=253)] = None,
+    name: Annotated[str | None, Query(min_length=3, max_length=100)] = None,
+) -> list[CompanyDirectoryEntry]:
+    """Look up verified companies by domain or name prefix.
+
+    Only verified companies appear, and only their id, legal name, and domain.
+    Contact details, registration identifiers, and webhook URLs are never
+    listed.
+    """
+    rows = service.lookup_companies(domain=domain, name=name)
+    return [CompanyDirectoryEntry(**row) for row in rows]
+
+
+# -----------------------------------------------------------------------------
+# Transfers
+# -----------------------------------------------------------------------------
+
+
+@router.post(
+    "",
+    response_model=TransferPublic,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a transfer request",
+)
+async def create_transfer(
+    payload: TransferCreateRequest,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    service: TransferDep,
+) -> TransferPublic:
+    """Request documents from a former employer.
+
+    The authenticated company always becomes the receiving company. The transfer
+    starts in 'requested' and moves no further until the employee consents.
+    """
+    created = service.create_transfer(
+        payload=payload,
+        requesting_company_id=context.company_id,
+        actor_id=context.api_key_id,
+        request_id=_request_id(request),
+    )
+    return TransferPublic(
+        **service.get_transfer(
+            transfer_id=UUID(created["id"]), company_id=context.company_id
+        )
+    )
+
+
+@router.get(
+    "",
+    response_model=TransferListResponse,
+    summary="List this company's transfers",
+)
+async def list_transfers(
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
+    service: TransferDep,
+    status_filter: Annotated[str | None, Query(alias="status", max_length=32)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> TransferListResponse:
+    """Transfers this company sends or receives. Never another company's."""
+    rows, total = service.list_transfers(
+        company_id=context.company_id,
+        status=status_filter,
+        limit=limit,
+        offset=offset,
+    )
+    return TransferListResponse(
+        transfers=[TransferPublic(**row) for row in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get(
+    "/{transfer_id}",
+    response_model=TransferPublic,
+    summary="Get one transfer",
+)
+async def get_transfer(
+    transfer_id: UUID,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
+    service: TransferDep,
+) -> TransferPublic:
+    """A transfer this company is a party to.
+
+    A transfer belonging to other companies returns 404, identical to one that
+    does not exist.
+    """
+    return TransferPublic(
+        **service.get_transfer(transfer_id=transfer_id, company_id=context.company_id)
+    )
+
+
+@router.post(
+    "/{transfer_id}/start",
+    response_model=TransferStartResponse,
+    summary="Begin releasing documents",
+)
+async def start_transfer(
+    transfer_id: UUID,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    service: TransferDep,
+) -> TransferStartResponse:
+    """Start the transfer. Only the RELEASING company may call this.
+
+    Returns a short-lived delivery grant. The releasing company's HR system
+    presents that grant when delivering documents directly to the receiving
+    company - the platform is not a hop in that path and never sees the
+    documents.
+    """
+    return TransferStartResponse(
+        **service.start_transfer(
+            transfer_id=transfer_id,
+            company_id=context.company_id,
+            actor_id=context.api_key_id,
+            request_id=_request_id(request),
+        )
+    )
+
+
+@router.post(
+    "/{transfer_id}/receipts",
+    response_model=TransferPublic,
+    summary="Report what was sent or received",
+)
+async def file_receipts(
+    transfer_id: UUID,
+    payload: DocumentReceiptBatch,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    service: TransferDep,
+) -> TransferPublic:
+    """File per-document receipts: type, checksum, and size only.
+
+    DO NOT send document content to this endpoint. The platform records that a
+    document moved and what its checksum was; it never stores the document. The
+    sending and receiving companies each file their own half, and the database
+    compares the two checksums itself.
+    """
+    service.record_receipts(
+        transfer_id=transfer_id,
+        company_id=context.company_id,
+        receipts=payload.receipts,
+        actor_id=context.api_key_id,
+        request_id=_request_id(request),
+    )
+    return TransferPublic(
+        **service.get_transfer(transfer_id=transfer_id, company_id=context.company_id)
+    )
+
+
+@router.post(
+    "/{transfer_id}/complete",
+    response_model=TransferPublic,
+    summary="Mark a transfer complete",
+)
+async def complete_transfer(
+    transfer_id: UUID,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    service: TransferDep,
+) -> TransferPublic:
+    """Only the releasing company may complete a transfer."""
+    service.complete_transfer(
+        transfer_id=transfer_id,
+        company_id=context.company_id,
+        actor_id=context.api_key_id,
+        request_id=_request_id(request),
+    )
+    return TransferPublic(
+        **service.get_transfer(transfer_id=transfer_id, company_id=context.company_id)
+    )
+
+
+@router.post(
+    "/{transfer_id}/fail",
+    response_model=TransferPublic,
+    summary="Report a transfer failure",
+)
+async def fail_transfer(
+    transfer_id: UUID,
+    payload: TransferFailRequest,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    service: TransferDep,
+) -> TransferPublic:
+    """Either party may report a failure."""
+    service.fail_transfer(
+        transfer_id=transfer_id,
+        company_id=context.company_id,
+        failure_code=payload.failure_code,
+        failure_detail=payload.failure_detail,
+        actor_id=context.api_key_id,
+        request_id=_request_id(request),
+    )
+    return TransferPublic(
+        **service.get_transfer(transfer_id=transfer_id, company_id=context.company_id)
+    )
+
+
+@router.post(
+    "/{transfer_id}/cancel",
+    response_model=TransferPublic,
+    summary="Cancel a transfer",
+)
+async def cancel_transfer(
+    transfer_id: UUID,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    service: TransferDep,
+) -> TransferPublic:
+    """Either party may cancel, but only before execution has begun."""
+    service.cancel_transfer(
+        transfer_id=transfer_id,
+        company_id=context.company_id,
+        actor_id=context.api_key_id,
+        request_id=_request_id(request),
+    )
+    return TransferPublic(
+        **service.get_transfer(transfer_id=transfer_id, company_id=context.company_id)
+    )

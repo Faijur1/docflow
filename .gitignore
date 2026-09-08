@@ -1,0 +1,58 @@
+# Environment / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+.vercel/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Backups / editor scratch
+*.bak
+*.orig
+*.rej
+*.swp
+*~
+
+# Consent handoff token file. It normally lives in the OS temp directory, well
+# outside this repository - this pattern is defence in depth in case that ever
+# changes. While it exists it is a live bearer capability for a consent decision.
+docflow_consent_handoff.json
+*handoff*.json
+
+# Local scratch
+scratch/
+tmp/
+.cache/
+
+# Secrets, in any of the shapes people reach for
+secrets.json
+credentials.json
+*.p12
+*.pfx
+service-account*.json

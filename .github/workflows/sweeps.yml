@@ -1,0 +1,39 @@
+name: Background sweeps
+
+# Free-tier scheduling: GitHub Actions runs the schedule, the API does the work.
+# This also wakes a Render free web service, which sleeps after inactivity.
+on:
+  schedule:
+    # 02:15 UTC daily. An off-hour reduces contention, and the odd minute avoids
+    # the top-of-hour spike when everyone else's cron fires.
+    - cron: "15 2 * * *"
+  workflow_dispatch: {}   # allows a manual run from the Actions tab
+
+jobs:
+  run-sweeps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Trigger sweeps
+        env:
+          API_URL: ${{ secrets.DOCFLOW_API_URL }}
+          SWEEP_TOKEN: ${{ secrets.SWEEP_TRIGGER_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # A free web service may be asleep; the first call can be slow.
+          response=$(curl --silent --show-error --fail-with-body \
+            --max-time 300 --retry 3 --retry-delay 20 --retry-connrefused \
+            -X POST "${API_URL}/api/v1/internal/sweeps/run" \
+            -H "X-Sweep-Token: ${SWEEP_TOKEN}" \
+            -H "Content-Type: application/json")
+
+          echo "$response" | python -m json.tool
+
+          # Surface per-row failures as a failed workflow run rather than a
+          # green tick over a silently broken job.
+          failed=$(echo "$response" | python -c "import json,sys; print(json.load(sys.stdin)['failed'])")
+          if [ "$failed" != "0" ]; then
+            echo "::error::${failed} rows failed during sweeps"
+            exit 1
+          fi

@@ -1,0 +1,167 @@
+"""Application configuration.
+
+All settings are loaded from environment variables (or a local .env file that is
+never committed). Nothing sensitive is ever hardcoded here.
+"""
+
+from functools import lru_cache
+from typing import Annotated, Literal
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
+    # --- Application ---
+    APP_NAME: str = "DocFlow"
+    ENVIRONMENT: Literal["development", "staging", "production"] = "development"
+    DEBUG: bool = False
+    API_V1_PREFIX: str = "/api/v1"
+
+    # --- Security ---
+    SECRET_KEY: str = Field(min_length=32)
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, ge=1, le=1440)
+    CONSENT_TOKEN_EXPIRE_MINUTES: int = Field(default=60, ge=1, le=1440)
+
+    # Pepper for blind-index HMACs (employee email/phone lookup hashes).
+    # Rotating this invalidates every existing blind index, so treat it as
+    # permanent for the life of the data.
+    BLIND_INDEX_PEPPER: str = Field(min_length=32)
+
+    # --- Email delivery ---
+    # 'logging' writes to the application log and sends nothing - development
+    # only. 'resend' delivers for real. Validated below so a production
+    # deployment cannot start on the logging sender.
+    EMAIL_PROVIDER: Literal["logging", "resend"] = "logging"
+    RESEND_API_KEY: str | None = None
+    # Resend's shared test sender works with no domain verification, but can
+    # only deliver to the address that owns the Resend account. Replace with an
+    # address on a verified domain before any real employee is involved.
+    EMAIL_FROM: str = "onboarding@resend.dev"
+    EMAIL_FROM_NAME: str = "DocFlow"
+    EMAIL_TIMEOUT_SECONDS: float = Field(default=10.0, ge=1.0, le=60.0)
+    # Retries apply only to transient failures (429, 5xx, network).
+    EMAIL_MAX_RETRIES: int = Field(default=2, ge=0, le=5)
+
+    # --- Consent and OTP ---
+    # Pepper for OTP HMACs. Distinct from BLIND_INDEX_PEPPER so that rotating
+    # one does not affect the other; unlike the blind index, this one CAN be
+    # rotated freely (it only invalidates OTPs currently in flight).
+    OTP_PEPPER: str = Field(min_length=32)
+    OTP_LENGTH: int = Field(default=6, ge=6, le=10)
+    OTP_EXPIRE_MINUTES: int = Field(default=10, ge=1, le=60)
+    # After this many failed attempts the token is invalidated permanently.
+    # A lockout that expires would let an attacker grind the 10^6 space.
+    OTP_MAX_ATTEMPTS: int = Field(default=5, ge=3, le=10)
+    OTP_MAX_SENDS: int = Field(default=3, ge=1, le=10)
+    # How long a granted consent stays valid if no explicit expiry is given.
+    CONSENT_VALIDITY_DAYS: int = Field(default=30, ge=1, le=365)
+    # Base URL the employee's consent link points at (the frontend).
+    CONSENT_PORTAL_URL: str = "http://localhost:3000/consent"
+
+    # --- Transfers ---
+    # Delivery grants are bearer capabilities for real documents, so they are
+    # deliberately short-lived. Long enough for a batch job to pick one up,
+    # short enough that a leaked grant is near-worthless.
+    DELIVERY_GRANT_TTL_MINUTES: int = Field(default=30, ge=5, le=240)
+    MAX_DOCUMENTS_PER_TRANSFER: int = Field(default=10, ge=1, le=20)
+
+    # --- Background sweeps and retention ---
+    # Shared secret for the sweep trigger endpoint. Distinct from SECRET_KEY so
+    # it can be rotated independently and given only to the scheduler.
+    SWEEP_TRIGGER_TOKEN: str = Field(min_length=32)
+    # Safety valve: a sweep never touches more than this many rows in one run.
+    # A runaway sweep should be slow and obvious, not fast and total.
+    SWEEP_BATCH_LIMIT: int = Field(default=500, ge=1, le=5000)
+    # How long settled consent tokens are kept for debugging before deletion.
+    # They are staging state, never evidence.
+    CONSENT_TOKEN_RETENTION_DAYS: int = Field(default=90, ge=7, le=365)
+    # How long after a transfer finishes an employee reference is retained
+    # before erasure. Keep this defensible: it is the answer to "why do you
+    # still have this person's data?".
+    EMPLOYEE_RETENTION_DAYS: int = Field(default=365, ge=30, le=2555)
+
+    # --- Audit oversight ---
+    # Credential for the DPO / regulator view of the audit trail. Deliberately
+    # NOT a company API key: no tenant can hold it, and a compromised company
+    # credential cannot escalate into it. Read-only, and every use is audited.
+    AUDIT_OVERSIGHT_TOKEN: str = Field(min_length=32)
+    # Hard cap on any audit page, regardless of what a caller asks for.
+    AUDIT_MAX_PAGE_SIZE: int = Field(default=100, ge=1, le=500)
+    # How many of a company's transfers are considered when scoping its audit
+    # view. Beyond this, the per-transfer endpoint gives complete history.
+    AUDIT_TRANSFER_SCOPE_LIMIT: int = Field(default=1000, ge=100, le=5000)
+
+    # --- API keys ---
+    # 'live' or 'test' - becomes part of the key prefix so a test key is
+    # visually impossible to mistake for a production one.
+    API_KEY_ENVIRONMENT: Literal["live", "test"] = "test"
+    # Argon2id parameters, at OWASP's recommended second-choice profile
+    # (19 MiB, t=2, p=1). Raise memory before raising time if you tune these.
+    ARGON2_TIME_COST: int = Field(default=2, ge=1, le=10)
+    ARGON2_MEMORY_COST_KIB: int = Field(default=19456, ge=8192)
+    ARGON2_PARALLELISM: int = Field(default=1, ge=1, le=8)
+
+    # --- Supabase ---
+    SUPABASE_URL: str
+    SUPABASE_ANON_KEY: str
+    SUPABASE_SERVICE_ROLE_KEY: str
+    DATABASE_URL: str | None = None
+
+    # --- CORS ---
+    # NoDecode: parsed by the validator below, not as JSON by pydantic-settings.
+    BACKEND_CORS_ORIGINS: Annotated[list[str], NoDecode] = ["http://localhost:3000"]
+
+    # --- Rate limiting ---
+    RATE_LIMIT_PER_MINUTE: int = Field(default=60, ge=1)
+    # Registration is expensive and abusable, so it gets a far tighter budget.
+    RATE_LIMIT_REGISTER_PER_HOUR: int = Field(default=5, ge=1)
+    RATE_LIMIT_AUTH_PER_MINUTE: int = Field(default=20, ge=1)
+    # Trust X-Forwarded-For only behind a proxy that overwrites it (Render does).
+    TRUST_PROXY_HEADERS: bool = False
+
+    @field_validator("BACKEND_CORS_ORIGINS", mode="before")
+    @classmethod
+    def _split_origins(cls, value: object) -> object:
+        """Accept a comma-separated string from the environment."""
+        if isinstance(value, str):
+            return [origin.strip() for origin in value.split(",") if origin.strip()]
+        return value
+
+    @model_validator(mode="after")
+    def _validate_email_delivery(self) -> "Settings":
+        """Fail closed at startup rather than at the first send.
+
+        A misconfigured mailer is not discovered until an employee is waiting on
+        a consent link, so both of these are boot-time errors.
+        """
+        if self.ENVIRONMENT == "production" and self.EMAIL_PROVIDER != "resend":
+            raise ValueError(
+                "EMAIL_PROVIDER must be 'resend' in production; the logging "
+                "sender delivers nothing and writes OTPs to the log."
+            )
+        if self.EMAIL_PROVIDER == "resend" and not self.RESEND_API_KEY:
+            raise ValueError(
+                "EMAIL_PROVIDER is 'resend' but RESEND_API_KEY is not set."
+            )
+        return self
+
+    @property
+    def is_production(self) -> bool:
+        return self.ENVIRONMENT == "production"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Cached accessor so the environment is parsed exactly once per process."""
+    return Settings()  # type: ignore[call-arg]
+
+
+settings = get_settings()

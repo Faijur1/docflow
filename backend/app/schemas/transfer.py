@@ -1,0 +1,224 @@
+"""Request and response schemas for transfers and employee references.
+
+A note on what is absent by design: no schema here accepts a company_id for the
+*requesting* side. The requesting company always comes from the authenticated
+credential. A field for it would be an invitation to forget the rule.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+from app.core.hashing import normalize_email, normalize_phone
+from app.schemas.consent import DocumentType
+
+_E164_RE_MESSAGE = "Phone must be in E.164 format, e.g. +919876543210"
+
+
+class EmployeeReferenceInput(BaseModel):
+    """Minimal identity for the employee a transfer concerns.
+
+    This is the complete set of personal data the platform accepts. There is
+    deliberately no field for Aadhaar, PAN, date of birth, address, salary, or
+    anything else - the schema cannot store them, and neither can this API.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    full_name: Annotated[str, Field(min_length=1, max_length=200)]
+    email: EmailStr
+    phone: Annotated[str | None, Field(default=None, max_length=20)]
+    # The former employer's own payroll identifier, if the requester knows it.
+    employee_code: Annotated[str | None, Field(default=None, max_length=64)]
+    employment_start: date | None = None
+    employment_end: date | None = None
+
+    @field_validator("email")
+    @classmethod
+    def _normalize_email(cls, value: str) -> str:
+        return normalize_email(value)
+
+    @field_validator("phone")
+    @classmethod
+    def _validate_phone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = normalize_phone(value)
+        import re
+
+        if not re.match(r"^\+[1-9][0-9]{7,14}$", normalized):
+            raise ValueError(_E164_RE_MESSAGE)
+        return normalized
+
+    @field_validator("employment_end")
+    @classmethod
+    def _end_after_start(cls, value: date | None, info) -> date | None:
+        start = info.data.get("employment_start")
+        if value and start and value < start:
+            raise ValueError("Employment end cannot precede employment start")
+        return value
+
+
+class TransferCreateRequest(BaseModel):
+    """Create a transfer request.
+
+    The authenticated company becomes the RECEIVING company (to_company_id).
+    Only the former employer is named here, and only by id - obtained from the
+    company directory lookup.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    from_company_id: UUID
+    employee: EmployeeReferenceInput
+    requested_documents: Annotated[
+        list[DocumentType], Field(min_length=1, max_length=20)
+    ]
+    # Where the former employer should deliver. Validated for SSRF safety
+    # before it is ever handed to a connector.
+    delivery_endpoint: Annotated[str, Field(max_length=2000)]
+    idempotency_key: Annotated[str | None, Field(default=None, min_length=8, max_length=128)]
+
+    @field_validator("requested_documents")
+    @classmethod
+    def _dedupe(cls, value: list[str]) -> list[str]:
+        return sorted(set(value))
+
+    @field_validator("delivery_endpoint")
+    @classmethod
+    def _must_be_https(cls, value: str) -> str:
+        # Full SSRF validation happens in the service (it needs DNS); this is
+        # the cheap structural check that rejects obvious nonsense early.
+        if not value.startswith("https://"):
+            raise ValueError("Delivery endpoint must be an https:// URL")
+        return value
+
+
+class EmployeeReferencePublic(BaseModel):
+    """Employee reference as returned to a company party to the transfer.
+
+    Contact details are NOT included. A company that already knows the
+    employee's email does not need us to echo it, and one that does not should
+    not learn it from us.
+    """
+
+    id: UUID
+    full_name: str
+    employee_code: str | None = None
+    employment_start: date | None = None
+    employment_end: date | None = None
+
+
+class TransferDocumentPublic(BaseModel):
+    """A per-document receipt. Metadata only - never content."""
+
+    document_type: DocumentType
+    status: str
+    sender_checksum: str | None = None
+    receiver_checksum: str | None = None
+    sender_size_bytes: int | None = None
+    sent_at: datetime | None = None
+    received_at: datetime | None = None
+    failure_code: str | None = None
+
+
+class TransferPublic(BaseModel):
+    id: UUID
+    from_company_id: UUID
+    to_company_id: UUID
+    employee: EmployeeReferencePublic | None = None
+    requested_documents: list[DocumentType]
+    status: str
+    has_active_consent: bool = False
+    consented_scope: list[DocumentType] = Field(default_factory=list)
+    requested_at: datetime
+    consent_requested_at: datetime | None = None
+    consented_at: datetime | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    failure_code: str | None = None
+    failure_detail: str | None = None
+    documents: list[TransferDocumentPublic] = Field(default_factory=list)
+
+
+class TransferListResponse(BaseModel):
+    transfers: list[TransferPublic]
+    total: int
+    limit: int
+    offset: int
+
+
+class TransferStartResponse(BaseModel):
+    """Returned to the former employer when a transfer begins.
+
+    The delivery grant is included ONLY here, and only to the company that must
+    present it. It is never returned in a list, a detail view, or an audit
+    record.
+    """
+
+    transfer_id: UUID
+    status: str
+    authorised_documents: list[DocumentType]
+    delivery_endpoint: str
+    delivery_grant: str
+    grant_expires_at: datetime
+
+
+class DocumentReceiptInput(BaseModel):
+    """One party's report of a single document having moved."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    document_type: DocumentType
+    # SHA-256 of the document as it was sent or received. The document itself
+    # must never be sent to this API.
+    checksum: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    size_bytes: Annotated[int, Field(gt=0, le=104857600)]
+
+    @field_validator("checksum")
+    @classmethod
+    def _lowercase(cls, value: str) -> str:
+        return value.lower()
+
+
+class DocumentReceiptBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    receipts: Annotated[list[DocumentReceiptInput], Field(min_length=1, max_length=20)]
+
+
+class TransferFailRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    failure_code: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")]
+    failure_detail: Annotated[str | None, Field(default=None, max_length=1000)]
+
+
+class CompanyDirectoryEntry(BaseModel):
+    """Minimal public directory record.
+
+    Only verified companies appear, and only these fields. Contact details,
+    identifiers, and webhook URLs are not part of the directory.
+    """
+
+    id: UUID
+    legal_name: str
+    verified_domain: str | None = None
+
+
+class TransferStatusCounts(BaseModel):
+    status: Literal[
+        "requested",
+        "consent_pending",
+        "consented",
+        "in_progress",
+        "completed",
+        "failed",
+        "cancelled",
+        "expired",
+    ]
+    count: int

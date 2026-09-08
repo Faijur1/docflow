@@ -1,0 +1,179 @@
+"""Request and response schemas for the auth surface.
+
+Validation rules mirror the database CHECK constraints deliberately. The
+database is the last line of defence; these schemas are the first, and they let
+us reject bad input with a clear 422 instead of a constraint violation.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+from app.core.hashing import normalize_email, normalize_phone
+
+# Mirrors the database constraints in 0002_companies.sql.
+_CIN_RE = re.compile(r"^[A-Z0-9]{21}$")
+_PAN_RE = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
+_GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z0-9]{13}$")
+_DOMAIN_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
+_E164_RE = re.compile(r"^\+[1-9][0-9]{7,14}$")
+
+# Scopes a key may hold. An unknown scope is rejected rather than ignored, so a
+# typo cannot silently produce a key with fewer permissions than intended.
+ApiScope = Literal[
+    "transfers:read",
+    "transfers:write",
+    "consents:read",
+    "consents:write",
+    "employees:read",
+    "employees:write",
+    "audit:read",
+    "keys:manage",
+]
+
+DEFAULT_SCOPES: tuple[ApiScope, ...] = (
+    "transfers:read",
+    "transfers:write",
+    "consents:read",
+    "consents:write",
+    "employees:read",
+    "employees:write",
+)
+
+
+class CompanyRegistrationRequest(BaseModel):
+    """Public registration payload. Rate-limited and unauthenticated."""
+
+    # Reject unexpected fields outright: silently ignoring them invites a caller
+    # to think they set something (like `status`) that we never read.
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    legal_name: Annotated[str, Field(min_length=2, max_length=250)]
+    contact_email: EmailStr
+    contact_phone: Annotated[str | None, Field(default=None, max_length=20)]
+
+    cin: Annotated[str | None, Field(default=None)]
+    pan: Annotated[str | None, Field(default=None)]
+    gstin: Annotated[str | None, Field(default=None)]
+    verified_domain: Annotated[str | None, Field(default=None, max_length=253)]
+
+    @field_validator("contact_email")
+    @classmethod
+    def _normalize_email(cls, value: str) -> str:
+        return normalize_email(value)
+
+    @field_validator("contact_phone")
+    @classmethod
+    def _validate_phone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = normalize_phone(value)
+        if not _E164_RE.match(normalized):
+            raise ValueError("Phone must be in E.164 format, e.g. +919876543210")
+        return normalized
+
+    @field_validator("cin", "pan", "gstin")
+    @classmethod
+    def _uppercase_identifiers(cls, value: str | None) -> str | None:
+        return value.upper() if value else None
+
+    @field_validator("cin")
+    @classmethod
+    def _validate_cin(cls, value: str | None) -> str | None:
+        if value and not _CIN_RE.match(value):
+            raise ValueError("CIN must be 21 uppercase alphanumeric characters")
+        return value
+
+    @field_validator("pan")
+    @classmethod
+    def _validate_pan(cls, value: str | None) -> str | None:
+        if value and not _PAN_RE.match(value):
+            raise ValueError("PAN must match the format AAAAA9999A")
+        return value
+
+    @field_validator("gstin")
+    @classmethod
+    def _validate_gstin(cls, value: str | None) -> str | None:
+        if value and not _GSTIN_RE.match(value):
+            raise ValueError("GSTIN must be 15 characters, starting with 2 digits")
+        return value
+
+    @field_validator("verified_domain")
+    @classmethod
+    def _validate_domain(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        lowered = value.lower().removeprefix("www.")
+        if not _DOMAIN_RE.match(lowered):
+            raise ValueError("Domain must look like example.com")
+        return lowered
+
+
+class CompanyPublic(BaseModel):
+    """Company data safe to return to its own authenticated caller."""
+
+    id: UUID
+    legal_name: str
+    contact_email: str
+    status: str
+    verified_at: datetime | None = None
+    created_at: datetime
+
+
+class ApiKeyCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: Annotated[str, Field(min_length=1, max_length=100)]
+    scopes: Annotated[list[ApiScope], Field(default_factory=lambda: list(DEFAULT_SCOPES))]
+    # Optional lifetime. Short-lived keys are strongly preferred for integrations.
+    expires_in_days: Annotated[int | None, Field(default=None, ge=1, le=730)]
+
+    @field_validator("scopes")
+    @classmethod
+    def _dedupe_scopes(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("At least one scope is required")
+        return sorted(set(value))
+
+
+class ApiKeyPublic(BaseModel):
+    """API key metadata. Deliberately contains no hash and no secret."""
+
+    id: UUID
+    name: str
+    key_prefix: str
+    scopes: list[str]
+    created_at: datetime
+    expires_at: datetime | None = None
+    revoked_at: datetime | None = None
+    last_used_at: datetime | None = None
+
+
+class ApiKeyIssuedResponse(BaseModel):
+    """Returned once, at creation. The plaintext key is never retrievable again."""
+
+    key: ApiKeyPublic
+    # The only time this value exists outside the caller's own storage.
+    plaintext_key: str
+    warning: str = (
+        "Store this key securely now. It cannot be retrieved again, "
+        "and it will not authenticate until the company is verified."
+    )
+
+
+class RegistrationResponse(BaseModel):
+    company: CompanyPublic
+    initial_key: ApiKeyIssuedResponse
+
+
+class AuthContextResponse(BaseModel):
+    """Describes the credential the current request authenticated with."""
+
+    company: CompanyPublic
+    api_key_id: UUID
+    scopes: list[str]

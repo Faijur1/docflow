@@ -1,0 +1,492 @@
+"""Auth service and tenant-scoping tests.
+
+These run entirely in-process against a stub Supabase client, so no database is
+required. The stub mimics only the PostgREST query-builder methods this code
+actually uses, and - importantly - it enforces the .eq() filters, so a missing
+tenant filter shows up as a test failure rather than passing silently.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from tests.schema_rules import enforce as enforce_checks
+from fastapi.testclient import TestClient
+
+from app.api.deps import AuthenticationError, get_auth_service
+from app.core.hashing import generate_api_key, parse_api_key, verify_api_key_secret
+from app.main import app
+from app.schemas.auth import ApiKeyCreateRequest, CompanyRegistrationRequest
+from app.services.auth_service import AuthService
+
+
+# -----------------------------------------------------------------------------
+# Stub Supabase client
+# -----------------------------------------------------------------------------
+
+
+class _Query:
+    def __init__(self, store: dict, table: str) -> None:
+        self._store = store
+        self._table = table
+        self._filters: list[tuple[str, object]] = []
+        self._op = "select"
+        self._payload: dict = {}
+        self._embed_companies = False
+
+    # --- builder methods ---
+    def select(self, columns: str = "*"):
+        self._op = "select"
+        self._embed_companies = "companies(" in columns
+        return self
+
+    def insert(self, data: dict):
+        self._op = "insert"
+        self._payload = data
+        return self
+
+    def update(self, data: dict):
+        self._op = "update"
+        self._payload = data
+        return self
+
+    def delete(self):
+        self._op = "delete"
+        return self
+
+    def eq(self, column: str, value):
+        self._filters.append((column, value))
+        return self
+
+    def is_(self, column: str, value):
+        self._filters.append((column, None if value == "null" else value))
+        return self
+
+    def order(self, *_args, **_kwargs):
+        return self
+
+    def limit(self, *_args, **_kwargs):
+        return self
+
+    # --- execution ---
+    def _matches(self, row: dict) -> bool:
+        return all(row.get(col) == val for col, val in self._filters)
+
+    def execute(self):
+        rows = self._store.setdefault(self._table, [])
+
+        if self._op == "insert":
+            row = dict(self._payload)
+            row.setdefault("id", str(uuid.uuid4()))
+            row.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+            row.setdefault("revoked_at", None)
+            row.setdefault("last_used_at", None)
+            row.setdefault("expires_at", None)
+            row.setdefault("verified_at", None)
+            enforce_checks(self._table, row)
+            rows.append(row)
+            return _Result([row])
+
+        matched = [r for r in rows if self._matches(r)]
+
+        if self._op == "update":
+            for row in matched:
+                candidate = {**row, **self._payload}
+                enforce_checks(self._table, candidate)
+                row.update(self._payload)
+            return _Result(matched)
+
+        if self._op == "delete":
+            for row in matched:
+                rows.remove(row)
+            return _Result(matched)
+
+        # select - resolve the companies embed the auth query relies on
+        if self._embed_companies:
+            out = []
+            for row in matched:
+                enriched = dict(row)
+                company = next(
+                    (
+                        c
+                        for c in self._store.get("companies", [])
+                        if c["id"] == row.get("company_id")
+                    ),
+                    None,
+                )
+                enriched["companies"] = company
+                out.append(enriched)
+            return _Result(out)
+
+        return _Result([dict(r) for r in matched])
+
+
+class _Result:
+    def __init__(self, data: list) -> None:
+        self.data = data
+
+
+class StubClient:
+    def __init__(self) -> None:
+        self.store: dict[str, list[dict]] = {"companies": [], "company_api_keys": []}
+
+    def table(self, name: str) -> _Query:
+        return _Query(self.store, name)
+
+
+@pytest.fixture
+def db() -> StubClient:
+    return StubClient()
+
+
+@pytest.fixture
+def service(db: StubClient) -> AuthService:
+    return AuthService(db)
+
+
+def _verify(db: StubClient, company_id: str) -> None:
+    """Move a company to 'verified' so its keys can authenticate."""
+    for company in db.store["companies"]:
+        if company["id"] == company_id:
+            company["status"] = "verified"
+            company["verified_at"] = datetime.now(timezone.utc).isoformat()
+
+
+def _register(service: AuthService, name: str, email: str):
+    return service.register_company(
+        CompanyRegistrationRequest(legal_name=name, contact_email=email)
+    )
+
+
+# -----------------------------------------------------------------------------
+# Key generation and hashing
+# -----------------------------------------------------------------------------
+
+
+def test_generated_key_matches_schema_constraints() -> None:
+    generated = generate_api_key()
+
+    # Must satisfy company_api_keys_prefix_format.
+    assert generated.prefix.startswith(("dfk_live_", "dfk_test_"))
+    assert len(generated.prefix) == len("dfk_test_") + 8
+    # Must satisfy company_api_keys_hash_format.
+    assert generated.hash.startswith("$argon2")
+    # The plaintext must never appear inside what we store.
+    assert generated.plaintext not in generated.hash
+
+
+def test_key_roundtrips_through_parse_and_verify() -> None:
+    generated = generate_api_key()
+    parsed = parse_api_key(generated.plaintext)
+
+    assert parsed is not None
+    prefix, secret = parsed
+    assert prefix == generated.prefix
+    assert verify_api_key_secret(secret, generated.hash)
+    assert not verify_api_key_secret("wrong-secret", generated.hash)
+
+
+def test_malformed_keys_are_rejected_by_parser() -> None:
+    for bad in ["", "garbage", "dfk_live_short_x", "Bearer dfk_live_aaaaaaaa_" + "a" * 43]:
+        assert parse_api_key(bad) is None
+
+
+# -----------------------------------------------------------------------------
+# Registration
+# -----------------------------------------------------------------------------
+
+
+def test_registration_creates_pending_company_with_unusable_key(
+    service: AuthService, db: StubClient
+) -> None:
+    company, _key, plaintext = _register(service, "Acme Pvt Ltd", "hr@acme.example")
+
+    assert company["status"] == "pending_verification"
+    # The key exists but must not authenticate before verification.
+    assert service.authenticate(plaintext) is None
+
+    _verify(db, company["id"])
+    assert service.authenticate(plaintext) is not None
+
+
+def test_registration_never_persists_the_plaintext_key(
+    service: AuthService, db: StubClient
+) -> None:
+    _company, _key, plaintext = _register(service, "Acme Pvt Ltd", "hr@acme.example")
+    _prefix, secret = parse_api_key(plaintext)
+
+    stored = db.store["company_api_keys"][0]
+    assert secret not in str(stored)
+    assert stored["key_hash"].startswith("$argon2")
+
+
+# -----------------------------------------------------------------------------
+# Authentication
+# -----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def verified_company(service: AuthService, db: StubClient):
+    company, _key, plaintext = _register(service, "Acme Pvt Ltd", "hr@acme.example")
+    _verify(db, company["id"])
+    return company, plaintext
+
+
+def test_authenticate_returns_context_scoped_to_the_owning_company(
+    service: AuthService, verified_company
+) -> None:
+    company, plaintext = verified_company
+    context = service.authenticate(plaintext)
+
+    assert context is not None
+    assert str(context.company_id) == company["id"]
+    assert context.has_scope("transfers:read")
+    assert not context.has_scope("keys:manage")  # not in the default set
+
+
+def test_revoked_key_stops_authenticating(
+    service: AuthService, verified_company, db: StubClient
+) -> None:
+    company, plaintext = verified_company
+    key_id = db.store["company_api_keys"][0]["id"]
+
+    assert service.authenticate(plaintext) is not None
+    service.revoke_api_key(uuid.UUID(company["id"]), uuid.UUID(key_id))
+    assert service.authenticate(plaintext) is None
+
+
+def test_expired_key_is_rejected(
+    service: AuthService, verified_company, db: StubClient
+) -> None:
+    _company, plaintext = verified_company
+    db.store["company_api_keys"][0]["expires_at"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=1)
+    ).isoformat()
+
+    assert service.authenticate(plaintext) is None
+
+
+def test_unparseable_expiry_fails_closed(
+    service: AuthService, verified_company, db: StubClient
+) -> None:
+    _company, plaintext = verified_company
+    db.store["company_api_keys"][0]["expires_at"] = "not-a-timestamp"
+
+    assert service.authenticate(plaintext) is None
+
+
+def test_suspended_company_cannot_authenticate(
+    service: AuthService, verified_company, db: StubClient
+) -> None:
+    _company, plaintext = verified_company
+    db.store["companies"][0]["status"] = "suspended"
+
+    assert service.authenticate(plaintext) is None
+
+
+def test_valid_secret_against_another_companys_prefix_fails(
+    service: AuthService, db: StubClient
+) -> None:
+    """A secret is only valid for the key it was minted for."""
+    company_a, _k, key_a = _register(service, "Alpha Ltd", "hr@alpha.example")
+    company_b, _k2, key_b = _register(service, "Beta Ltd", "hr@beta.example")
+    _verify(db, company_a["id"])
+    _verify(db, company_b["id"])
+
+    prefix_a, _secret_a = parse_api_key(key_a)
+    _prefix_b, secret_b = parse_api_key(key_b)
+
+    # Company B's secret bolted onto company A's prefix.
+    assert service.authenticate(f"{prefix_a}_{secret_b}") is None
+
+
+# -----------------------------------------------------------------------------
+# Tenant isolation
+# -----------------------------------------------------------------------------
+
+
+def test_company_cannot_list_another_companys_keys(
+    service: AuthService, db: StubClient
+) -> None:
+    company_a, _k, _p = _register(service, "Alpha Ltd", "hr@alpha.example")
+    company_b, _k2, _p2 = _register(service, "Beta Ltd", "hr@beta.example")
+
+    keys_a = service.list_api_keys(uuid.UUID(company_a["id"]))
+    keys_b = service.list_api_keys(uuid.UUID(company_b["id"]))
+
+    assert len(keys_a) == 1 and len(keys_b) == 1
+    assert keys_a[0].id != keys_b[0].id
+
+
+def test_company_cannot_revoke_another_companys_key(
+    service: AuthService, db: StubClient
+) -> None:
+    company_a, _k, _p = _register(service, "Alpha Ltd", "hr@alpha.example")
+    company_b, _k2, key_b_plain = _register(service, "Beta Ltd", "hr@beta.example")
+    _verify(db, company_b["id"])
+
+    b_key_id = next(
+        row["id"]
+        for row in db.store["company_api_keys"]
+        if row["company_id"] == company_b["id"]
+    )
+
+    # Company A tries to revoke company B's key by id.
+    from app.core.exceptions import NotFoundError
+
+    with pytest.raises(NotFoundError):
+        service.revoke_api_key(uuid.UUID(company_a["id"]), uuid.UUID(b_key_id))
+
+    # B's key still works - the attempt changed nothing.
+    assert service.authenticate(key_b_plain) is not None
+
+
+def test_listed_keys_never_expose_hashes(service: AuthService) -> None:
+    company, _k, _p = _register(service, "Alpha Ltd", "hr@alpha.example")
+    keys = service.list_api_keys(uuid.UUID(company["id"]))
+
+    serialized = keys[0].model_dump_json()
+    assert "key_hash" not in serialized
+    assert "argon2" not in serialized
+
+
+# -----------------------------------------------------------------------------
+# HTTP layer
+# -----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def client(db: StubClient):
+    app.dependency_overrides[get_auth_service] = lambda: AuthService(db)
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()
+
+
+def test_register_endpoint_returns_key_once(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/auth/register",
+        json={"legal_name": "Acme Pvt Ltd", "contact_email": "HR@Acme.Example"},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["company"]["status"] == "pending_verification"
+    # Email was normalised to lowercase, satisfying the DB constraint.
+    assert body["company"]["contact_email"] == "hr@acme.example"
+    assert body["initial_key"]["plaintext_key"].startswith("dfk_")
+    # The response must not carry the hash.
+    assert "key_hash" not in response.text
+
+
+def test_register_rejects_unknown_fields(client: TestClient) -> None:
+    """A caller must not be able to smuggle in a privileged field."""
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "legal_name": "Acme Pvt Ltd",
+            "contact_email": "hr@acme.example",
+            "status": "verified",  # attempt to self-verify
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_register_validates_pan_format(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "legal_name": "Acme Pvt Ltd",
+            "contact_email": "hr@acme.example",
+            "pan": "NOTAPAN",
+        },
+    )
+    assert response.status_code == 422
+    assert "pan" in response.text.lower()
+
+
+def test_protected_endpoint_requires_credentials(client: TestClient) -> None:
+    response = client.get("/api/v1/auth/me")
+
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"].startswith("Bearer")
+    assert response.json()["error"]["message"] == "Invalid or missing credentials."
+
+
+def test_bad_and_missing_credentials_are_indistinguishable(client: TestClient) -> None:
+    missing = client.get("/api/v1/auth/me")
+    malformed = client.get(
+        "/api/v1/auth/me", headers={"Authorization": "Bearer nonsense"}
+    )
+    well_formed_but_wrong = client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": "Bearer dfk_test_aaaaaaaa_" + "a" * 43},
+    )
+
+    bodies = {
+        missing.json()["error"]["message"],
+        malformed.json()["error"]["message"],
+        well_formed_but_wrong.json()["error"]["message"],
+    }
+    assert len(bodies) == 1  # one message for every failure mode
+    assert {missing.status_code, malformed.status_code,
+            well_formed_but_wrong.status_code} == {401}
+
+
+def test_me_endpoint_returns_own_company(client: TestClient, db: StubClient) -> None:
+    registration = client.post(
+        "/api/v1/auth/register",
+        json={"legal_name": "Acme Pvt Ltd", "contact_email": "hr@acme.example"},
+    ).json()
+    _verify(db, registration["company"]["id"])
+    key = registration["initial_key"]["plaintext_key"]
+
+    response = client.get(
+        "/api/v1/auth/me", headers={"Authorization": f"Bearer {key}"}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["company"]["id"] == registration["company"]["id"]
+
+
+def test_key_management_requires_scope(client: TestClient, db: StubClient) -> None:
+    """The default key set does not include keys:manage."""
+    registration = client.post(
+        "/api/v1/auth/register",
+        json={"legal_name": "Acme Pvt Ltd", "contact_email": "hr@acme.example"},
+    ).json()
+    _verify(db, registration["company"]["id"])
+    key = registration["initial_key"]["plaintext_key"]
+
+    response = client.get(
+        "/api/v1/auth/api-keys", headers={"Authorization": f"Bearer {key}"}
+    )
+    assert response.status_code == 403
+
+    # Grant the scope and the same key now works.
+    db.store["company_api_keys"][0]["scopes"].append("keys:manage")
+    response = client.get(
+        "/api/v1/auth/api-keys", headers={"Authorization": f"Bearer {key}"}
+    )
+    assert response.status_code == 200
+
+
+def test_registration_is_rate_limited(client: TestClient) -> None:
+    """The registration budget is small and must actually be enforced."""
+    from app.core.config import settings
+
+    last = None
+    for i in range(settings.RATE_LIMIT_REGISTER_PER_HOUR + 2):
+        last = client.post(
+            "/api/v1/auth/register",
+            json={
+                "legal_name": f"Company {i}",
+                "contact_email": f"hr{i}@example.example",
+            },
+        )
+
+    assert last.status_code == 429
+    assert "Retry-After" in last.headers

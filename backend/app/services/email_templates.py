@@ -1,0 +1,136 @@
+"""Email bodies for the consent flow.
+
+Kept separate from transport so the wording can be reviewed - and translated -
+without reading HTTP code. These messages go to an employee who may never have
+heard of this platform, so they say who is asking, what for, and what happens if
+the recipient does nothing.
+
+WHAT THESE MESSAGES MUST NEVER CONTAIN
+  * the consent token and the OTP in the SAME message - they are separate
+    factors and are sent separately
+  * any document content, or any personal data beyond what the recipient
+    already knows about themselves
+  * tracking pixels or click-tracking redirects: a consent notice must not
+    quietly report the data principal's behaviour back to us
+"""
+
+from __future__ import annotations
+
+import html
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class EmailContent:
+    subject: str
+    text: str
+    html: str
+
+
+def _wrap(body_html: str) -> str:
+    """Minimal, inline-styled HTML. No external assets, no tracking."""
+    return (
+        '<!doctype html><html><body style="margin:0;padding:24px;'
+        'font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;'
+        'font-size:15px;line-height:1.55;color:#1a1a1a;background:#f6f7f9">'
+        '<div style="max-width:560px;margin:0 auto;background:#ffffff;'
+        'border:1px solid #e3e5e8;border-radius:8px;padding:28px">'
+        f"{body_html}"
+        '<hr style="border:none;border-top:1px solid #e3e5e8;margin:24px 0">'
+        '<p style="font-size:12px;color:#6b7280;margin:0">'
+        "DocFlow transfers employment documents between employers only with the "
+        "employee&rsquo;s consent. We never store the documents themselves."
+        "</p></div></body></html>"
+    )
+
+
+def consent_request_email(
+    *, employee_name: str, from_company: str, to_company: str, consent_url: str
+) -> EmailContent:
+    """The message carrying the consent link. Contains no OTP."""
+    name = html.escape(employee_name)
+    old = html.escape(from_company)
+    new = html.escape(to_company)
+    url = html.escape(consent_url, quote=True)
+
+    text = f"""Hello {employee_name},
+
+{to_company} has asked to receive some of your employment documents from
+{from_company}.
+
+Nothing will be shared unless you agree. To read exactly what is being
+requested and decide, open this link:
+
+{consent_url}
+
+You will be asked for a one-time password, sent in a separate email, to
+confirm it is really you.
+
+If you do nothing, the request expires and no documents are transferred.
+If you were not expecting this, you can safely ignore this email - or refuse
+the request using the link above.
+
+This link is personal to you. Please do not forward it.
+"""
+
+    body = (
+        f"<p>Hello {name},</p>"
+        f"<p><strong>{new}</strong> has asked to receive some of your "
+        f"employment documents from <strong>{old}</strong>.</p>"
+        "<p>Nothing will be shared unless you agree. To read exactly what is "
+        "being requested and decide:</p>"
+        f'<p style="margin:24px 0"><a href="{url}" '
+        'style="background:#1f6feb;color:#ffffff;text-decoration:none;'
+        'padding:11px 20px;border-radius:6px;display:inline-block">'
+        "Review this request</a></p>"
+        "<p>You will be asked for a one-time password, sent in a separate "
+        "email, to confirm it is really you.</p>"
+        "<p>If you do nothing, the request expires and no documents are "
+        "transferred. If you were not expecting this, you can safely ignore "
+        "this email &mdash; or refuse the request using the link above.</p>"
+        '<p style="color:#6b7280;font-size:13px">This link is personal to you. '
+        "Please do not forward it.</p>"
+    )
+
+    return EmailContent(
+        subject=f"{to_company} has requested your employment documents",
+        text=text,
+        html=_wrap(body),
+    )
+
+
+def otp_email(*, otp: str, expires_in_minutes: int) -> EmailContent:
+    """The message carrying the one-time password. Contains no link.
+
+    Deliberately sparse: it names no company and no documents, so a code
+    intercepted in isolation reveals nothing about the employee or the request.
+    """
+    text = f"""Your DocFlow one-time password is:
+
+    {otp}
+
+It expires in {expires_in_minutes} minutes and can be used once.
+
+Enter it on the consent page you already have open. Nobody from DocFlow or
+from either employer will ever ask you for this code. If you did not request
+it, ignore this email - no action will be taken without it.
+"""
+
+    body = (
+        "<p>Your DocFlow one-time password is:</p>"
+        f'<p style="font-size:30px;font-weight:600;letter-spacing:5px;'
+        f'margin:20px 0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">'
+        f"{html.escape(otp)}</p>"
+        f"<p>It expires in {expires_in_minutes} minutes and can be used once.</p>"
+        "<p>Enter it on the consent page you already have open.</p>"
+        '<p style="color:#6b7280;font-size:13px">Nobody from DocFlow or from '
+        "either employer will ever ask you for this code. If you did not "
+        "request it, ignore this email &mdash; no action will be taken "
+        "without it.</p>"
+    )
+
+    return EmailContent(
+        subject="Your DocFlow one-time password",
+        text=text,
+        html=_wrap(body),
+    )

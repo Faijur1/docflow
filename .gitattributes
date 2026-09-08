@@ -1,0 +1,23 @@
+# Normalise line endings so the repository always stores LF, regardless of the
+# platform a contributor works on. Without this, a Windows checkout commits CRLF
+# and every file shows as wholly changed to a Linux collaborator or a CI build.
+* text=auto eol=lf
+
+# Shell scripts and SQL must keep LF even on Windows checkouts: CRLF breaks
+# shebang lines and can confuse psql.
+*.sh   text eol=lf
+*.sql  text eol=lf
+
+# Windows-native scripts genuinely need CRLF.
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+
+# Never touch binary content.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.pdf  binary
+*.woff binary
+*.woff2 binary
