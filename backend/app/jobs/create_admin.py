@@ -70,6 +70,21 @@ def main(argv: list[str] | None = None) -> int:
         print("That does not look like an email address.")
         return 2
 
+    # Validate with the SAME library the login endpoint uses. A looser check
+    # here would happily create an administrator who can never sign in - the
+    # API rejects reserved domains such as .test and .invalid.
+    try:
+        from email_validator import EmailNotValidError, validate_email
+
+        email = validate_email(email, check_deliverability=False).normalized
+    except ImportError:
+        pass
+    except EmailNotValidError as exc:
+        print(f"That address cannot be used: {exc}")
+        print("Reserved domains such as .test and .invalid are refused by the")
+        print("sign-in endpoint, so an admin created with one could not log in.")
+        return 2
+
     full_name = argv[1] if len(argv) > 1 else _prompt("Full name")
     if not full_name:
         print("A full name is required, so decisions can be attributed to a person.")
