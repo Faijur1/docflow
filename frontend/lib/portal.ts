@@ -254,3 +254,204 @@ export function completePasswordReset(
     body: JSON.stringify({ password }),
   });
 }
+
+// -----------------------------------------------------------------------------
+// Transfers
+// -----------------------------------------------------------------------------
+// Every call below is tenant-scoped by the backend from the session cookie.
+// Nothing here sends a company id for the caller's own side, and nothing here
+// should start doing so: a transfer the API declines to show must stay unseen,
+// and a client-supplied tenant id is how that guarantee gets lost.
+
+export type DocumentType =
+  | "experience_letter"
+  | "relieving_letter"
+  | "salary_slip"
+  | "form_16"
+  | "pf_uan_details"
+  | "offer_letter";
+
+export type TransferStatus =
+  | "requested"
+  | "consent_pending"
+  | "consented"
+  | "in_progress"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+export interface EmployeeReference {
+  id: string;
+  full_name: string;
+  employee_code: string | null;
+  employment_start: string | null;
+  employment_end: string | null;
+}
+
+export interface TransferDocument {
+  document_type: DocumentType;
+  status: string;
+  sender_checksum: string | null;
+  receiver_checksum: string | null;
+  sender_size_bytes: number | null;
+  sent_at: string | null;
+  received_at: string | null;
+  failure_code: string | null;
+}
+
+export interface Transfer {
+  id: string;
+  from_company_id: string;
+  to_company_id: string;
+  from_company_name: string | null;
+  to_company_name: string | null;
+  employee: EmployeeReference | null;
+  requested_documents: DocumentType[];
+  status: TransferStatus;
+  has_active_consent: boolean;
+  consented_scope: DocumentType[];
+  requested_at: string;
+  consent_requested_at: string | null;
+  consented_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  failure_code: string | null;
+  failure_detail: string | null;
+  documents: TransferDocument[];
+}
+
+export interface TransferPage {
+  transfers: Transfer[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface DirectoryCompany {
+  id: string;
+  legal_name: string;
+  verified_domain: string | null;
+}
+
+/**
+ * The one response that carries a delivery grant.
+ *
+ * It is returned once, to the releasing company, and is never retrievable
+ * again. Anything holding it must treat it as a credential.
+ */
+export interface TransferStart {
+  transfer_id: string;
+  status: TransferStatus;
+  authorised_documents: DocumentType[];
+  delivery_endpoint: string;
+  delivery_grant: string;
+  grant_expires_at: string;
+}
+
+export interface ConsentRequestCreated {
+  transfer_id: string;
+  consent_token_id: string;
+  /** Masked by the API - it will not re-disclose an address in full. */
+  sent_to: string;
+  expires_at: string;
+}
+
+export function lookupCompanies(query: {
+  domain?: string;
+  name?: string;
+}): Promise<DirectoryCompany[]> {
+  const params = new URLSearchParams();
+  if (query.domain) params.set("domain", query.domain);
+  if (query.name) params.set("name", query.name);
+  return call<DirectoryCompany[]>(
+    `/api/v1/transfers/companies/lookup?${params.toString()}`,
+  );
+}
+
+export function listTransfers(options: {
+  status?: string;
+  limit?: number;
+  offset?: number;
+} = {}): Promise<TransferPage> {
+  const params = new URLSearchParams();
+  if (options.status) params.set("status", options.status);
+  params.set("limit", String(options.limit ?? 50));
+  params.set("offset", String(options.offset ?? 0));
+  return call<TransferPage>(`/api/v1/transfers?${params.toString()}`);
+}
+
+export function getTransfer(transferId: string): Promise<Transfer> {
+  return call<Transfer>(`/api/v1/transfers/${encodeURIComponent(transferId)}`);
+}
+
+export function createTransfer(input: {
+  from_company_id: string;
+  employee: {
+    full_name: string;
+    email: string;
+    phone?: string;
+    employee_code?: string;
+    employment_start?: string;
+    employment_end?: string;
+  };
+  requested_documents: DocumentType[];
+  delivery_endpoint: string;
+  idempotency_key?: string;
+}): Promise<Transfer> {
+  return call<Transfer>("/api/v1/transfers", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+/** Ask the employee for consent. The token goes to them, never to us. */
+export function requestConsent(
+  transferId: string,
+): Promise<ConsentRequestCreated> {
+  return call<ConsentRequestCreated>("/api/v1/consent/requests", {
+    method: "POST",
+    body: JSON.stringify({ transfer_id: transferId, channel: "email" }),
+  });
+}
+
+export function startTransfer(transferId: string): Promise<TransferStart> {
+  return call<TransferStart>(
+    `/api/v1/transfers/${encodeURIComponent(transferId)}/start`,
+    { method: "POST" },
+  );
+}
+
+export function fileReceipts(
+  transferId: string,
+  receipts: { document_type: DocumentType; checksum: string; size_bytes: number }[],
+): Promise<Transfer> {
+  return call<Transfer>(
+    `/api/v1/transfers/${encodeURIComponent(transferId)}/receipts`,
+    { method: "POST", body: JSON.stringify({ receipts }) },
+  );
+}
+
+export function completeTransfer(transferId: string): Promise<Transfer> {
+  return call<Transfer>(
+    `/api/v1/transfers/${encodeURIComponent(transferId)}/complete`,
+    { method: "POST" },
+  );
+}
+
+export function failTransfer(
+  transferId: string,
+  failure: { failure_code: string; failure_detail?: string },
+): Promise<Transfer> {
+  return call<Transfer>(
+    `/api/v1/transfers/${encodeURIComponent(transferId)}/fail`,
+    { method: "POST", body: JSON.stringify(failure) },
+  );
+}
+
+export function cancelTransfer(transferId: string): Promise<Transfer> {
+  return call<Transfer>(
+    `/api/v1/transfers/${encodeURIComponent(transferId)}/cancel`,
+    { method: "POST" },
+  );
+}

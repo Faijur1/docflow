@@ -1,16 +1,25 @@
 "use client";
 
 /**
- * The signed-in shell.
+ * The signed-in shell and the transfer list.
  *
- * Its main job right now is the verification gate: a pending company must be
- * told clearly why it cannot do anything, rather than being shown controls that
- * refuse when used. The backend enforces the gate regardless - this is the
- * honest explanation of it, not the enforcement.
+ * Two jobs, and the order matters:
+ *
+ *   1. The verification gate. A pending company must be told plainly why it
+ *      cannot do anything, rather than being shown controls that refuse when
+ *      used. The backend enforces the gate regardless - this is the honest
+ *      explanation of it, not the enforcement.
+ *
+ *   2. The list. Each row answers the only question a reader actually has:
+ *      what is this waiting on, and is it waiting on me? That is why the
+ *      counterparty name and the role ("you are releasing" / "you requested")
+ *      are on the row itself, rather than something to be worked out by opening
+ *      each transfer in turn.
  */
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import {
   Button,
@@ -23,7 +32,38 @@ import {
   SectionTitle,
   Skeleton,
 } from "@/components/ui";
-import { PortalError, currentSession, logout, type Session } from "@/lib/portal";
+import {
+  StatusPill,
+  counterparty,
+  documentLabel,
+  formatDate,
+  roleOf,
+} from "@/components/transfers";
+import {
+  PortalError,
+  currentSession,
+  listTransfers,
+  logout,
+  type Session,
+  type Transfer,
+} from "@/lib/portal";
+
+/**
+ * The API filters by one exact status, so these are single statuses rather than
+ * invented groupings. "All" is the only place a cancelled, failed, or expired
+ * transfer appears - closed work should not compete for attention with open
+ * work, but it must still be findable.
+ */
+const TABS = [
+  { key: "", label: "All" },
+  { key: "requested", label: "Requested" },
+  { key: "consent_pending", label: "Awaiting consent" },
+  { key: "consented", label: "Consented" },
+  { key: "in_progress", label: "In progress" },
+  { key: "completed", label: "Completed" },
+] as const;
+
+const PAGE_SIZE = 25;
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -95,12 +135,14 @@ export default function DashboardPage() {
 
         {!verified && <PendingBanner status={session.company_status} />}
 
+        {verified && <TransferList companyId={session.company_id} />}
+
         <Card>
           <SectionTitle>Company</SectionTitle>
           <dl className="mt-1 divide-y divide-line">
             <DetailRow
               label="Status"
-              value={<StatusPill status={session.company_status} />}
+              value={<CompanyStatusPill status={session.company_status} />}
             />
             <DetailRow
               label="Reference"
@@ -111,16 +153,6 @@ export default function DashboardPage() {
           </dl>
         </Card>
 
-        {verified && (
-          <Card>
-            <SectionTitle>Transfers</SectionTitle>
-            <p className="mt-2 text-[15px] leading-relaxed text-ink-muted">
-              Transfer management is available through the API. A dashboard view
-              for it is not built yet.
-            </p>
-          </Card>
-        )}
-
         <div>
           <Button variant="secondary" onClick={signOut}>
             Sign out
@@ -130,6 +162,192 @@ export default function DashboardPage() {
     </Page>
   );
 }
+
+// -----------------------------------------------------------------------------
+// Transfers
+// -----------------------------------------------------------------------------
+
+function TransferList({ companyId }: { companyId: string }) {
+  const [tab, setTab] = useState<string>("");
+  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState<{ rows: Transfer[]; total: number } | null>(
+    null,
+  );
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async (status: string, from: number) => {
+    setPage(null);
+    setError(null);
+    try {
+      const result = await listTransfers({
+        status: status || undefined,
+        limit: PAGE_SIZE,
+        offset: from,
+      });
+      setPage({ rows: result.transfers, total: result.total });
+    } catch (caught) {
+      setError(
+        caught instanceof PortalError
+          ? caught.message
+          : "Could not load your transfers.",
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    void load(tab, offset);
+  }, [tab, offset, load]);
+
+  const selectTab = (key: string) => {
+    // A filter change invalidates the page number; keeping it would land the
+    // reader on an empty page of a list that is not empty.
+    setOffset(0);
+    setTab(key);
+  };
+
+  const total = page?.total ?? 0;
+  const showing = page?.rows.length ?? 0;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <SectionTitle>Transfers</SectionTitle>
+        <Link
+          href="/dashboard/new"
+          className="inline-flex min-h-[44px] items-center justify-center rounded-md bg-accent px-4 py-2.5 text-[15px] font-medium text-white transition-colors hover:bg-accent-hover"
+        >
+          New transfer request
+        </Link>
+      </div>
+
+      <nav aria-label="Filter transfers" className="flex flex-wrap gap-2">
+        {TABS.map((entry) => (
+          <button
+            key={entry.key || "all"}
+            type="button"
+            onClick={() => selectTab(entry.key)}
+            aria-current={tab === entry.key ? "page" : undefined}
+            className={`rounded-md border px-3.5 py-2 text-[14px] font-medium transition-colors ${
+              tab === entry.key
+                ? "border-accent bg-accent text-white"
+                : "border-line bg-surface text-ink hover:bg-canvas"
+            }`}
+          >
+            {entry.label}
+          </button>
+        ))}
+      </nav>
+
+      {error && (
+        <Notice tone="error" live>
+          {error}
+        </Notice>
+      )}
+
+      {page === null && !error && <Skeleton />}
+
+      {page?.rows.length === 0 && (
+        <Card>
+          <p className="text-[15px] leading-relaxed text-ink-muted">
+            {tab === ""
+              ? "No transfers yet. Start by requesting documents from an employee’s former employer."
+              : "Nothing in this view."}
+          </p>
+        </Card>
+      )}
+
+      {page && page.rows.length > 0 && (
+        <>
+          <ul className="space-y-3">
+            {page.rows.map((transfer) => (
+              <li key={transfer.id}>
+                <TransferRow transfer={transfer} companyId={companyId} />
+              </li>
+            ))}
+          </ul>
+
+          {total > PAGE_SIZE && (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-[14px] text-ink-muted" aria-live="polite">
+                {offset + 1}&ndash;{offset + showing} of {total}
+              </p>
+              <div className="flex gap-3">
+                <Button
+                  variant="secondary"
+                  disabled={offset === 0}
+                  onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                >
+                  Previous
+                </Button>
+                <Button
+                  variant="secondary"
+                  disabled={offset + showing >= total}
+                  onClick={() => setOffset(offset + PAGE_SIZE)}
+                >
+                  Next
+                </Button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function TransferRow({
+  transfer,
+  companyId,
+}: {
+  transfer: Transfer;
+  companyId: string;
+}) {
+  const role = roleOf(transfer, companyId);
+  const other = counterparty(transfer, companyId);
+
+  // The scope the employee actually approved, when they have approved one. It
+  // can be narrower than what was requested, and the narrower list is the one
+  // that will move, so it is the one shown.
+  const documents = transfer.has_active_consent
+    ? transfer.consented_scope
+    : transfer.requested_documents;
+
+  return (
+    <Link
+      href={`/dashboard/transfers/${transfer.id}`}
+      className="block rounded-lg border border-line bg-surface p-4 transition-colors hover:border-accent/40 hover:bg-canvas sm:p-5"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+        <div className="min-w-0">
+          <p className="text-[15px] font-semibold">
+            {transfer.employee?.full_name ?? "Employee"}
+          </p>
+          <p className="mt-0.5 text-[14px] text-ink-muted">
+            {role === "releasing"
+              ? `You are releasing to ${other}`
+              : `You requested from ${other}`}
+          </p>
+        </div>
+        <StatusPill status={transfer.status} />
+      </div>
+
+      <p className="mt-3 text-[14px] leading-relaxed text-ink-muted">
+        {transfer.has_active_consent && (
+          <span className="font-medium text-ink">Approved: </span>
+        )}
+        {documents.map(documentLabel).join(", ")}
+      </p>
+
+      <p className="mt-2 text-[13px] text-ink-faint">
+        Requested {formatDate(transfer.requested_at)}
+      </p>
+    </Link>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Account status
+// -----------------------------------------------------------------------------
 
 function PendingBanner({ status }: { status: string }) {
   if (status === "pending_verification") {
@@ -158,7 +376,7 @@ function PendingBanner({ status }: { status: string }) {
   );
 }
 
-function StatusPill({ status }: { status: string }) {
+function CompanyStatusPill({ status }: { status: string }) {
   const tones: Record<string, string> = {
     verified: "bg-success-soft text-success border-success/30",
     pending_verification: "bg-warning-soft text-warning border-warning/30",
