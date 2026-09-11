@@ -242,7 +242,22 @@ def _check_verification_decisions(row: dict) -> None:
         _fail("cvd_evidence_is_object")
 
 
+def _check_password_reset_tokens(row: dict) -> None:
+    if not _matches(row.get("token_hash"), r"^[a-f0-9]{64}$"):
+        _fail("prt_token_hash_format")
+    # Exactly one subject: never both, never neither.
+    subjects = [row.get("company_user_id"), row.get("platform_admin_id")]
+    if sum(1 for s in subjects if s) != 1:
+        _fail("prt_exactly_one_subject")
+    if row.get("consumed_at") and row.get("invalidated_at"):
+        _fail("prt_terminal_state_exclusive")
+    ua = row.get("requested_user_agent")
+    if ua is not None and len(ua) > 512:
+        _fail("prt_user_agent_len")
+
+
 _RULES = {
+    "password_reset_tokens": _check_password_reset_tokens,
     "company_users": _check_company_users,
     "platform_admins": _check_platform_admins,
     "company_verification_decisions": _check_verification_decisions,

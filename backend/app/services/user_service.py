@@ -214,7 +214,7 @@ class UserService:
         """Re-read a user on every request, so a disabled account stops working."""
         rows = (
             self._db.table("company_users")
-            .select("id,company_id,email,full_name,role,disabled_at")
+            .select("id,company_id,email,full_name,role,disabled_at,sessions_valid_from")
             .eq("id", str(user_id))
             .limit(1)
             .execute()
@@ -236,7 +236,7 @@ class UserService:
     def load_platform_admin(self, admin_id: UUID) -> dict | None:
         rows = (
             self._db.table("platform_admins")
-            .select("id,email,full_name,disabled_at")
+            .select("id,email,full_name,disabled_at,sessions_valid_from")
             .eq("id", str(admin_id))
             .limit(1)
             .execute()

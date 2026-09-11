@@ -34,7 +34,11 @@ import httpx
 
 from app.core.config import settings
 from app.core.otp import mask_email
-from app.services.email_templates import consent_request_email, otp_email
+from app.services.email_templates import (
+    consent_request_email,
+    otp_email,
+    password_reset_email,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +76,15 @@ class NotificationSender(Protocol):
     ) -> None: ...
 
     def send_otp(self, *, email: str, otp: str, expires_in_minutes: int) -> None: ...
+
+    def send_password_reset(
+        self,
+        *,
+        email: str,
+        full_name: str,
+        reset_url: str,
+        expires_in_minutes: int,
+    ) -> None: ...
 
 
 # -----------------------------------------------------------------------------
@@ -118,6 +131,16 @@ class LoggingNotificationSender:
             email,
             otp,
             expires_in_minutes,
+        )
+
+    def send_password_reset(
+        self, *, email: str, full_name: str, reset_url: str, expires_in_minutes: int
+    ) -> None:
+        logger.warning(
+            "[DEV ONLY] Password reset for %s (valid %s minutes): %s",
+            email,
+            expires_in_minutes,
+            reset_url,
         )
 
 
@@ -172,6 +195,16 @@ class ResendNotificationSender:
     def send_otp(self, *, email: str, otp: str, expires_in_minutes: int) -> None:
         content = otp_email(otp=otp, expires_in_minutes=expires_in_minutes)
         self._send(email, content, purpose="otp")
+
+    def send_password_reset(
+        self, *, email: str, full_name: str, reset_url: str, expires_in_minutes: int
+    ) -> None:
+        content = password_reset_email(
+            full_name=full_name,
+            reset_url=reset_url,
+            expires_in_minutes=expires_in_minutes,
+        )
+        self._send(email, content, purpose="password_reset")
 
     # --- transport ---------------------------------------------------------
 

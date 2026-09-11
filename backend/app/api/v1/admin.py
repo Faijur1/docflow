@@ -90,6 +90,14 @@ def require_admin(
         logger.warning("Admin session for a disabled or missing admin")
         raise AuthenticationError
 
+    # Same cutoff as the company path: a password reset refuses every session
+    # issued before it.
+    from app.api.deps import _issued_before_cutoff
+
+    if _issued_before_cutoff(claims.issued_at, admin.get("sessions_valid_from")):
+        logger.info("Admin session refused: issued before the account cutoff")
+        raise AuthenticationError
+
     # Same CSRF control as the company session: the cookie is sent
     # automatically, so a state-changing request must prove it came from our own
     # page.

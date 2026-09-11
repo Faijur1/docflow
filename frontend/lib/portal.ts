@@ -213,3 +213,44 @@ export function decideCompany(
     }),
   });
 }
+
+// -----------------------------------------------------------------------------
+// Password reset
+// -----------------------------------------------------------------------------
+// Shared by company users and platform admins: one flow, so the form cannot
+// reveal which kind of account an address belongs to.
+
+export interface ResetTokenStatus {
+  valid: boolean;
+  account_type: "company_user" | "platform_admin";
+}
+
+/**
+ * Ask for a reset link.
+ *
+ * Resolves the same way whether or not the address has an account - the API
+ * answers identically on purpose, and this must not add a difference.
+ */
+export function requestPasswordReset(email: string): Promise<{ message: string }> {
+  return call<{ message: string }>("/api/v1/auth/password-reset/request", {
+    method: "POST",
+    body: JSON.stringify({ email }),
+  });
+}
+
+/** Check a link before showing the form, so an expired one says so up front. */
+export function checkResetToken(token: string): Promise<ResetTokenStatus> {
+  return call<ResetTokenStatus>(
+    `/api/v1/auth/password-reset/${encodeURIComponent(token)}`,
+  );
+}
+
+export function completePasswordReset(
+  token: string,
+  password: string,
+): Promise<void> {
+  return call<void>(`/api/v1/auth/password-reset/${encodeURIComponent(token)}`, {
+    method: "POST",
+    body: JSON.stringify({ password }),
+  });
+}

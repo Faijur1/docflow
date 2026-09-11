@@ -102,6 +102,13 @@ class Settings(BaseSettings):
     LOGIN_MAX_ATTEMPTS: int = Field(default=8, ge=3, le=20)
     LOGIN_LOCKOUT_MINUTES: int = Field(default=15, ge=1, le=1440)
 
+    # --- Password reset ---
+    # Short: a reset link is a full account takeover sitting in an inbox.
+    PASSWORD_RESET_EXPIRE_MINUTES: int = Field(default=30, ge=5, le=240)
+    # Where the emailed link points (the frontend reset page).
+    PASSWORD_RESET_URL: str = "http://localhost:3000/reset-password"
+    RATE_LIMIT_PASSWORD_RESET_PER_HOUR: int = Field(default=5, ge=1, le=50)
+
     # --- Audit oversight ---
     # Credential for the DPO / regulator view of the audit trail. Deliberately
     # NOT a company API key: no tenant can hold it, and a compromised company

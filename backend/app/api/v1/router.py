@@ -13,6 +13,7 @@ from app.api.v1 import (
     consent,
     health,
     internal,
+    password_reset,
     sessions,
     transfers,
 )
@@ -21,6 +22,9 @@ api_router = APIRouter()
 api_router.include_router(health.router)
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
 api_router.include_router(sessions.router, prefix="/auth", tags=["auth"])
+api_router.include_router(
+    password_reset.router, prefix="/auth/password-reset", tags=["auth"]
+)
 api_router.include_router(consent.router, prefix="/consent", tags=["consent"])
 api_router.include_router(transfers.router, prefix="/transfers", tags=["transfers"])
 api_router.include_router(audit.router, prefix="/audit", tags=["audit"])

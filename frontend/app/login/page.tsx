@@ -94,10 +94,16 @@ export default function LoginPage() {
               </div>
             )}
 
-            <div className="mt-6">
+            <div className="mt-6 flex flex-wrap items-center gap-4">
               <Button type="submit" busy={busy} disabled={!email || !password}>
                 Sign in
               </Button>
+              <a
+                href="/forgot-password"
+                className="text-[14px] font-medium text-accent underline underline-offset-4 hover:text-accent-hover"
+              >
+                Forgot your password?
+              </a>
             </div>
           </form>
         </Card>

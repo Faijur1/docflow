@@ -134,3 +134,52 @@ it, ignore this email - no action will be taken without it.
         text=text,
         html=_wrap(body),
     )
+
+
+def password_reset_email(
+    *, full_name: str, reset_url: str, expires_in_minutes: int
+) -> EmailContent:
+    """The message carrying a password reset link.
+
+    Says plainly that ignoring it is safe. Most people who receive an
+    unexpected reset email did not request one, and the useful instruction for
+    them is "do nothing", not a support number.
+    """
+    name = html.escape(full_name)
+    url = html.escape(reset_url, quote=True)
+
+    text = f"""Hello {full_name},
+
+Someone asked to reset the password for your DocFlow account. If that was
+you, use this link to choose a new one:
+
+{reset_url}
+
+The link works once and expires in {expires_in_minutes} minutes.
+
+Choosing a new password also signs you out everywhere else.
+
+If you did not ask for this, you can ignore this email. Your password has not
+changed and nothing happens unless the link above is used.
+"""
+
+    body = (
+        f"<p>Hello {name},</p>"
+        "<p>Someone asked to reset the password for your DocFlow account. "
+        "If that was you, choose a new one here:</p>"
+        f'<p style="margin:24px 0"><a href="{url}" '
+        'style="background:#1f6feb;color:#ffffff;text-decoration:none;'
+        'padding:11px 20px;border-radius:6px;display:inline-block">'
+        "Choose a new password</a></p>"
+        f"<p>The link works once and expires in {expires_in_minutes} minutes.</p>"
+        "<p>Choosing a new password also signs you out everywhere else.</p>"
+        '<p style="color:#6b7280;font-size:13px">If you did not ask for this, '
+        "you can ignore this email. Your password has not changed, and nothing "
+        "happens unless the link above is used.</p>"
+    )
+
+    return EmailContent(
+        subject="Reset your DocFlow password",
+        text=text,
+        html=_wrap(body),
+    )

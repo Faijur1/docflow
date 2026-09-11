@@ -175,6 +175,13 @@ def _context_from_session(
         logger.info("Session presented for a user that is disabled or gone")
         return None
 
+    # A password reset moves sessions_valid_from forward, which refuses every
+    # session issued before it. Sessions are signed tokens rather than rows, so
+    # this cutoff is what stands in for deleting them.
+    if _issued_before_cutoff(claims.issued_at, user.get("sessions_valid_from")):
+        logger.info("Session refused: issued before the account cutoff")
+        return None
+
     # The company comes from the USER ROW, never from the token alone.
     if str(user["company_id"]) != str(claims.company_id):
         logger.warning("Session company mismatch for user %s", claims.subject_id)
@@ -197,6 +204,26 @@ def _context_from_session(
         user_email=user["email"],
         role=user["role"],
     )
+
+
+def _issued_before_cutoff(issued_at, cutoff: str | None) -> bool:
+    """True when a session predates the account's validity cutoff.
+
+    An unreadable cutoff refuses the session: on a request path, a value we
+    cannot interpret must not be treated as permission.
+    """
+    if not cutoff:
+        return False
+    from datetime import datetime, timezone
+
+    try:
+        moment = datetime.fromisoformat(cutoff)
+    except (ValueError, TypeError):
+        logger.warning("Unparseable sessions_valid_from; refusing the session")
+        return True
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return issued_at < moment
 
 
 def _stamp_request_state(request: Request, context: AuthContext) -> None:
