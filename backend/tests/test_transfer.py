@@ -45,6 +45,7 @@ class _Query:
         self._store = store
         self._table = table
         self._filters: list[tuple[str, object]] = []
+        self._in: list[tuple[str, set]] = []
         self._or: list[tuple[str, str]] = []
         self._ilike: tuple[str, str] | None = None
         self._op = "select"
@@ -84,6 +85,11 @@ class _Query:
         self._filters.append((column, None if value == "null" else value))
         return self
 
+    def in_(self, column: str, values):
+        """Set membership, as PostgREST's in. An empty set matches nothing."""
+        self._in.append((column, {str(v) for v in values}))
+        return self
+
     def or_(self, expression: str):
         # Parses the PostgREST form "col.eq.val,col2.eq.val2".
         for clause in expression.split(","):
@@ -104,6 +110,8 @@ class _Query:
 
     def _matches(self, row: dict) -> bool:
         if not all(row.get(c) == v for c, v in self._filters):
+            return False
+        if not all(str(row.get(c)) in v for c, v in self._in):
             return False
         if self._or and not any(row.get(c) == v for c, v in self._or):
             return False
@@ -589,6 +597,99 @@ def test_list_returns_only_this_companys_transfers(
     rows_other, total_other = service.list_transfers(company_id=uuid.UUID(OTHER_CO))
     assert total_other == 1
     assert rows_other[0]["from_company_id"] == OTHER_CO
+
+
+def test_list_carries_counterparty_names(
+    service: TransferService, db: StubClient
+) -> None:
+    """Without names the interface can only render a UUID for the other party."""
+    _create(service)
+
+    rows, _ = service.list_transfers(company_id=uuid.UUID(NEW_CO))
+    assert rows[0]["from_company_name"] == "Old Employer Pvt Ltd"
+    assert rows[0]["to_company_name"] == "New Employer Pvt Ltd"
+
+
+def test_list_reports_real_consent_state(
+    service: TransferService, db: StubClient
+) -> None:
+    """A list that defaults has_active_consent to False reads as a fact, not a gap.
+
+    The narrowed scope is asserted too: a receiving company that believes it is
+    owed three documents when the employee approved one has been misinformed by
+    the screen it trusts most.
+    """
+    transfer = _create(service)
+    assert service.list_transfers(company_id=uuid.UUID(NEW_CO))[0][0][
+        "has_active_consent"
+    ] is False
+
+    _to_consented(db, transfer["id"], scope=["experience_letter"])
+
+    rows, _ = service.list_transfers(company_id=uuid.UUID(NEW_CO))
+    assert rows[0]["has_active_consent"] is True
+    assert rows[0]["consented_scope"] == ["experience_letter"]
+
+
+def test_list_consent_state_follows_withdrawal_and_expiry(
+    service: TransferService, db: StubClient
+) -> None:
+    transfer = _create(service)
+    grant = _to_consented(db, transfer["id"])
+    db.store["consents"].append(
+        {"id": str(uuid.uuid4()), "transfer_id": transfer["id"],
+         "kind": "withdrawal", "supersedes_id": grant["id"],
+         "scope_documents": grant["scope_documents"], "expires_at": None}
+    )
+    rows, _ = service.list_transfers(company_id=uuid.UUID(NEW_CO))
+    assert rows[0]["has_active_consent"] is False
+    assert rows[0]["consented_scope"] == []
+
+    # Same question for a lapsed grant, and for one whose expiry cannot be read
+    # at all - an unparseable timestamp is not evidence of consent.
+    db.store["consents"] = []
+    _to_consented(db, transfer["id"])
+    db.store["consents"][0]["expires_at"] = (
+        datetime.now(timezone.utc) - timedelta(days=1)
+    ).isoformat()
+    assert service.list_transfers(company_id=uuid.UUID(NEW_CO))[0][0][
+        "has_active_consent"
+    ] is False
+
+    db.store["consents"][0]["expires_at"] = "not-a-timestamp"
+    assert service.list_transfers(company_id=uuid.UUID(NEW_CO))[0][0][
+        "has_active_consent"
+    ] is False
+
+
+def test_list_does_not_leak_another_transfers_consent(
+    service: TransferService, db: StubClient
+) -> None:
+    """The batched consent query is filtered by the page's own transfer ids."""
+    mine = _create(service)
+    theirs = str(uuid.uuid4())
+    db.store["transfers"].append(
+        {
+            "id": theirs, "from_company_id": OTHER_CO, "to_company_id": OLD_CO,
+            "employee_ref_id": str(uuid.uuid4()),
+            "requested_documents": ["form_16"], "status": "consented",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    _to_consented(db, theirs)
+
+    rows, _ = service.list_transfers(company_id=uuid.UUID(NEW_CO))
+    assert [r["id"] for r in rows] == [mine["id"]]
+    assert rows[0]["has_active_consent"] is False
+
+
+def test_detail_view_carries_counterparty_names(service: TransferService) -> None:
+    transfer = _create(service)
+    detail = service.get_transfer(
+        transfer_id=uuid.UUID(transfer["id"]), company_id=uuid.UUID(NEW_CO)
+    )
+    assert detail["from_company_name"] == "Old Employer Pvt Ltd"
+    assert detail["to_company_name"] == "New Employer Pvt Ltd"
 
 
 def test_detail_view_omits_employee_contact_details(

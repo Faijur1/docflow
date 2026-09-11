@@ -322,7 +322,80 @@ class TransferService:
         total = getattr(result, "count", None)
         if total is None:
             total = len(rows) + offset
-        return rows, total
+
+        return self._enrich(rows), total
+
+    def _enrich(self, rows: list[dict]) -> list[dict]:
+        """Attach counterparty names and real consent state to a page of rows.
+
+        Two batched queries for the whole page rather than two per row: a list
+        view that issues N+1 queries becomes the slowest screen in the product
+        exactly when a customer has enough transfers to care.
+
+        has_active_consent matters more than it looks. TransferPublic defaults
+        it to False, so an unenriched list reported "no consent" for transfers
+        that had it - worse than showing nothing, because it reads as fact.
+        """
+        if not rows:
+            return rows
+
+        company_ids = {r["from_company_id"] for r in rows} | {
+            r["to_company_id"] for r in rows
+        }
+        names: dict[str, str] = {}
+        if company_ids:
+            found = (
+                self._db.table("companies")
+                .select("id,legal_name")
+                .in_("id", sorted(company_ids))
+                .execute()
+            ).data
+            names = {c["id"]: c["legal_name"] for c in found}
+
+        transfer_ids = [r["id"] for r in rows]
+        grants = (
+            self._db.table("consents")
+            .select("id,transfer_id,scope_documents,expires_at,kind,supersedes_id")
+            .in_("transfer_id", transfer_ids)
+            .execute()
+        ).data
+
+        by_transfer: dict[str, dict] = {}
+        withdrawn: set[str] = set()
+        for row in grants:
+            if row["kind"] == "withdrawal" and row.get("supersedes_id"):
+                withdrawn.add(row["supersedes_id"])
+            elif row["kind"] == "grant":
+                by_transfer[row["transfer_id"]] = row
+
+        now = datetime.now(timezone.utc)
+        for row in rows:
+            row["from_company_name"] = names.get(row["from_company_id"])
+            row["to_company_name"] = names.get(row["to_company_id"])
+
+            grant = by_transfer.get(row["id"])
+            active = False
+            scope: list[str] = []
+            if grant and grant["id"] not in withdrawn:
+                expires = grant.get("expires_at")
+                lapsed = False
+                if expires:
+                    try:
+                        moment = datetime.fromisoformat(expires)
+                        if moment.tzinfo is None:
+                            moment = moment.replace(tzinfo=timezone.utc)
+                        lapsed = moment <= now
+                    except (ValueError, TypeError):
+                        # Fail closed: an unreadable expiry is not consent.
+                        lapsed = True
+                if not lapsed:
+                    active = True
+                    scope = list(grant.get("scope_documents") or [])
+
+            row["has_active_consent"] = active
+            row["consented_scope"] = scope
+
+        return rows
 
     def get_transfer(self, *, transfer_id: UUID, company_id: UUID) -> dict:
         """Fetch one transfer, enriched with consent state and receipts."""
@@ -338,8 +411,13 @@ class TransferService:
 
         employee = self._get_employee(transfer["employee_ref_id"])
 
+        from_company = self._get_company(UUID(transfer["from_company_id"]))
+        to_company = self._get_company(UUID(transfer["to_company_id"]))
+
         return {
             **transfer,
+            "from_company_name": from_company["legal_name"],
+            "to_company_name": to_company["legal_name"],
             "employee": {
                 "id": employee["id"],
                 "full_name": employee["full_name"],

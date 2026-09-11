@@ -130,6 +130,11 @@ class TransferPublic(BaseModel):
     id: UUID
     from_company_id: UUID
     to_company_id: UUID
+    # Without these the interface can only show a UUID for the counterparty,
+    # which is unreadable. Names only - the directory exposes no more than this,
+    # and a transfer payload should not become a second directory.
+    from_company_name: str | None = None
+    to_company_name: str | None = None
     employee: EmployeeReferencePublic | None = None
     requested_documents: list[DocumentType]
     status: str
