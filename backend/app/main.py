@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.api.deps import CSRF_HEADER
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
@@ -45,7 +46,11 @@ def create_app() -> FastAPI:
         allow_origins=settings.BACKEND_CORS_ORIGINS,  # explicit origins, never "*"
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        # CSRF_HEADER is imported rather than spelled out: the portal sends it
+        # on every request, and a preflight naming a header that is not in
+        # this list is refused with "Disallowed CORS headers" - a 400 the
+        # browser reports only as a generic CORS failure.
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID", CSRF_HEADER],
         max_age=600,
     )
     if settings.is_production:

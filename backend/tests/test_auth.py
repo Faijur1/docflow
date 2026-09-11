@@ -86,6 +86,11 @@ class _Query:
             row.setdefault("last_used_at", None)
             row.setdefault("expires_at", None)
             row.setdefault("verified_at", None)
+            # company_users.email is globally unique in the schema.
+            if self._table == "company_users" and any(
+                r.get("email") == row.get("email") for r in rows
+            ):
+                raise RuntimeError("23505 duplicate key value")
             enforce_checks(self._table, row)
             rows.append(row)
             return _Result([row])
@@ -102,6 +107,16 @@ class _Query:
         if self._op == "delete":
             for row in matched:
                 rows.remove(row)
+                # company_api_keys and company_users both declare
+                # ON DELETE CASCADE from companies, so deleting a company takes
+                # its credentials with it. Without this the stub leaves orphans
+                # the real database never would.
+                if self._table == "companies":
+                    for child in ("company_api_keys", "company_users"):
+                        self._store[child] = [
+                            r for r in self._store.get(child, [])
+                            if r.get("company_id") != row.get("id")
+                        ]
             return _Result(matched)
 
         # select - resolve the companies embed the auth query relies on
@@ -131,7 +146,9 @@ class _Result:
 
 class StubClient:
     def __init__(self) -> None:
-        self.store: dict[str, list[dict]] = {"companies": [], "company_api_keys": []}
+        self.store: dict[str, list[dict]] = {
+            "companies": [], "company_api_keys": [], "company_users": [],
+        }
 
     def table(self, name: str) -> _Query:
         return _Query(self.store, name)
@@ -155,9 +172,22 @@ def _verify(db: StubClient, company_id: str) -> None:
             company["verified_at"] = datetime.now(timezone.utc).isoformat()
 
 
+OWNER_PASSWORD = "Str0ng-Passw0rd!"
+
+
 def _register(service: AuthService, name: str, email: str):
+    """Register a company. Returns (company, key_row, plaintext, owner)."""
     return service.register_company(
-        CompanyRegistrationRequest(legal_name=name, contact_email=email)
+        CompanyRegistrationRequest(
+            legal_name=name,
+            contact_email=email,
+            owner={
+                "full_name": "Owner Person",
+                # Unique per company: company_users.email is globally unique.
+                "email": f"owner+{email}",
+                "password": OWNER_PASSWORD,
+            },
+        )
     )
 
 
@@ -202,7 +232,7 @@ def test_malformed_keys_are_rejected_by_parser() -> None:
 def test_registration_creates_pending_company_with_unusable_key(
     service: AuthService, db: StubClient
 ) -> None:
-    company, _key, plaintext = _register(service, "Acme Pvt Ltd", "hr@acme.example")
+    company, _key, plaintext, _owner = _register(service, "Acme Pvt Ltd", "hr@acme.example")
 
     assert company["status"] == "pending_verification"
     # The key exists but must not authenticate before verification.
@@ -215,7 +245,7 @@ def test_registration_creates_pending_company_with_unusable_key(
 def test_registration_never_persists_the_plaintext_key(
     service: AuthService, db: StubClient
 ) -> None:
-    _company, _key, plaintext = _register(service, "Acme Pvt Ltd", "hr@acme.example")
+    _company, _key, plaintext, _owner = _register(service, "Acme Pvt Ltd", "hr@acme.example")
     _prefix, secret = parse_api_key(plaintext)
 
     stored = db.store["company_api_keys"][0]
@@ -230,7 +260,7 @@ def test_registration_never_persists_the_plaintext_key(
 
 @pytest.fixture
 def verified_company(service: AuthService, db: StubClient):
-    company, _key, plaintext = _register(service, "Acme Pvt Ltd", "hr@acme.example")
+    company, _key, plaintext, _owner = _register(service, "Acme Pvt Ltd", "hr@acme.example")
     _verify(db, company["id"])
     return company, plaintext
 
@@ -291,8 +321,8 @@ def test_valid_secret_against_another_companys_prefix_fails(
     service: AuthService, db: StubClient
 ) -> None:
     """A secret is only valid for the key it was minted for."""
-    company_a, _k, key_a = _register(service, "Alpha Ltd", "hr@alpha.example")
-    company_b, _k2, key_b = _register(service, "Beta Ltd", "hr@beta.example")
+    company_a, _k, key_a, _o1 = _register(service, "Alpha Ltd", "hr@alpha.example")
+    company_b, _k2, key_b, _o2 = _register(service, "Beta Ltd", "hr@beta.example")
     _verify(db, company_a["id"])
     _verify(db, company_b["id"])
 
@@ -311,8 +341,8 @@ def test_valid_secret_against_another_companys_prefix_fails(
 def test_company_cannot_list_another_companys_keys(
     service: AuthService, db: StubClient
 ) -> None:
-    company_a, _k, _p = _register(service, "Alpha Ltd", "hr@alpha.example")
-    company_b, _k2, _p2 = _register(service, "Beta Ltd", "hr@beta.example")
+    company_a, _k, _p, _o1 = _register(service, "Alpha Ltd", "hr@alpha.example")
+    company_b, _k2, _p2, _o2 = _register(service, "Beta Ltd", "hr@beta.example")
 
     keys_a = service.list_api_keys(uuid.UUID(company_a["id"]))
     keys_b = service.list_api_keys(uuid.UUID(company_b["id"]))
@@ -324,8 +354,8 @@ def test_company_cannot_list_another_companys_keys(
 def test_company_cannot_revoke_another_companys_key(
     service: AuthService, db: StubClient
 ) -> None:
-    company_a, _k, _p = _register(service, "Alpha Ltd", "hr@alpha.example")
-    company_b, _k2, key_b_plain = _register(service, "Beta Ltd", "hr@beta.example")
+    company_a, _k, _p, _o1 = _register(service, "Alpha Ltd", "hr@alpha.example")
+    company_b, _k2, key_b_plain, _o2 = _register(service, "Beta Ltd", "hr@beta.example")
     _verify(db, company_b["id"])
 
     b_key_id = next(
@@ -345,7 +375,7 @@ def test_company_cannot_revoke_another_companys_key(
 
 
 def test_listed_keys_never_expose_hashes(service: AuthService) -> None:
-    company, _k, _p = _register(service, "Alpha Ltd", "hr@alpha.example")
+    company, _k, _p, _owner_row = _register(service, "Alpha Ltd", "hr@alpha.example")
     keys = service.list_api_keys(uuid.UUID(company["id"]))
 
     serialized = keys[0].model_dump_json()
@@ -369,7 +399,15 @@ def client(db: StubClient):
 def test_register_endpoint_returns_key_once(client: TestClient) -> None:
     response = client.post(
         "/api/v1/auth/register",
-        json={"legal_name": "Acme Pvt Ltd", "contact_email": "HR@Acme.Example"},
+        json={
+            "legal_name": "Acme Pvt Ltd",
+            "contact_email": "HR@Acme.Example",
+            "owner": {
+                "full_name": "Owner Person",
+                "email": "owner@acme.example",
+                "password": "Str0ng-Passw0rd!",
+            },
+        },
     )
 
     assert response.status_code == 201
@@ -389,6 +427,11 @@ def test_register_rejects_unknown_fields(client: TestClient) -> None:
         json={
             "legal_name": "Acme Pvt Ltd",
             "contact_email": "hr@acme.example",
+            "owner": {
+                "full_name": "Owner Person",
+                "email": "owner@acme.example",
+                "password": "Str0ng-Passw0rd!",
+            },
             "status": "verified",  # attempt to self-verify
         },
     )
@@ -401,6 +444,11 @@ def test_register_validates_pan_format(client: TestClient) -> None:
         json={
             "legal_name": "Acme Pvt Ltd",
             "contact_email": "hr@acme.example",
+            "owner": {
+                "full_name": "Owner Person",
+                "email": "owner@acme.example",
+                "password": "Str0ng-Passw0rd!",
+            },
             "pan": "NOTAPAN",
         },
     )
@@ -439,7 +487,15 @@ def test_bad_and_missing_credentials_are_indistinguishable(client: TestClient) -
 def test_me_endpoint_returns_own_company(client: TestClient, db: StubClient) -> None:
     registration = client.post(
         "/api/v1/auth/register",
-        json={"legal_name": "Acme Pvt Ltd", "contact_email": "hr@acme.example"},
+        json={
+            "legal_name": "Acme Pvt Ltd",
+            "contact_email": "hr@acme.example",
+            "owner": {
+                "full_name": "Owner Person",
+                "email": "owner@acme.example",
+                "password": "Str0ng-Passw0rd!",
+            },
+        },
     ).json()
     _verify(db, registration["company"]["id"])
     key = registration["initial_key"]["plaintext_key"]
@@ -456,7 +512,15 @@ def test_key_management_requires_scope(client: TestClient, db: StubClient) -> No
     """The default key set does not include keys:manage."""
     registration = client.post(
         "/api/v1/auth/register",
-        json={"legal_name": "Acme Pvt Ltd", "contact_email": "hr@acme.example"},
+        json={
+            "legal_name": "Acme Pvt Ltd",
+            "contact_email": "hr@acme.example",
+            "owner": {
+                "full_name": "Owner Person",
+                "email": "owner@acme.example",
+                "password": "Str0ng-Passw0rd!",
+            },
+        },
     ).json()
     _verify(db, registration["company"]["id"])
     key = registration["initial_key"]["plaintext_key"]
@@ -485,8 +549,201 @@ def test_registration_is_rate_limited(client: TestClient) -> None:
             json={
                 "legal_name": f"Company {i}",
                 "contact_email": f"hr{i}@example.example",
+                "owner": {
+                    "full_name": "Owner Person",
+                    "email": f"owner{i}@example.example",
+                    "password": "Str0ng-Passw0rd!",
+                },
             },
         )
 
     assert last.status_code == 429
     assert "Retry-After" in last.headers
+
+
+# -----------------------------------------------------------------------------
+# CORS preflight
+# -----------------------------------------------------------------------------
+
+
+def test_preflight_allows_the_csrf_header(client: TestClient) -> None:
+    """The portal sends the CSRF header on every request.
+
+    If it is missing from allow_headers, Starlette answers the preflight with
+    400 "Disallowed CORS headers" - which the browser reports only as a generic
+    CORS failure, pointing the reader at origins rather than at headers. This
+    pins the two together so adding a required header without allowing it fails
+    here rather than in a browser console.
+    """
+    from app.api.deps import CSRF_HEADER
+
+    response = client.options(
+        "/api/v1/auth/login",
+        headers={
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": f"content-type,{CSRF_HEADER.lower()}",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    allowed = response.headers.get("access-control-allow-headers", "").lower()
+    assert CSRF_HEADER.lower() in allowed
+
+
+def test_preflight_still_refuses_an_unlisted_origin(client: TestClient) -> None:
+    """Widening headers must not have widened origins."""
+    response = client.options(
+        "/api/v1/auth/login",
+        headers={
+            "Origin": "https://not-our-site.example",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert "access-control-allow-origin" not in response.headers
+
+
+def test_credentialed_cors_never_uses_a_wildcard(client: TestClient) -> None:
+    """A wildcard origin is rejected by browsers when credentials are included,
+    and session cookies require credentials."""
+    response = client.options(
+        "/api/v1/auth/login",
+        headers={
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"
+    assert response.headers.get("access-control-allow-credentials") == "true"
+
+
+# -----------------------------------------------------------------------------
+# Owner account creation at registration
+# -----------------------------------------------------------------------------
+
+
+def test_registration_creates_an_owner_who_can_sign_in(
+    service: AuthService, db: StubClient
+) -> None:
+    """The gap this closes: a company nobody could log in to."""
+    from app.services.user_service import UserService
+
+    company, _key, _plaintext, owner = _register(
+        service, "Acme Pvt Ltd", "hr@acme.example"
+    )
+
+    assert owner["role"] == "owner"
+    assert owner["company_id"] == company["id"]
+
+    _verify(db, company["id"])
+    authed = UserService(db).authenticate_company_user(
+        email=owner["email"], password=OWNER_PASSWORD
+    )
+    assert str(authed.company_id) == company["id"]
+    assert authed.role == "owner"
+
+
+def test_owner_password_is_never_stored_in_plaintext(
+    service: AuthService, db: StubClient
+) -> None:
+    _register(service, "Acme Pvt Ltd", "hr@acme.example")
+    stored = db.store["company_users"][0]
+
+    assert OWNER_PASSWORD not in str(stored)
+    assert stored["password_hash"].startswith("$argon2")
+
+
+def test_registration_response_never_echoes_the_password(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "legal_name": "Acme Pvt Ltd",
+            "contact_email": "hr@acme.example",
+            "owner": {
+                "full_name": "Owner Person",
+                "email": "owner@acme.example",
+                "password": "Str0ng-Passw0rd!",
+            },
+        },
+    )
+
+    assert response.status_code == 201
+    assert "Str0ng-Passw0rd!" not in response.text
+    assert "password" not in response.json()["owner"]
+    assert response.json()["owner"]["role"] == "owner"
+
+
+def test_weak_owner_password_is_rejected_with_specifics(client: TestClient) -> None:
+    """The caller must learn WHICH requirement failed."""
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "legal_name": "Acme Pvt Ltd",
+            "contact_email": "hr@acme.example",
+            "owner": {
+                "full_name": "Owner Person",
+                "email": "owner@acme.example",
+                "password": "alllowercaseletters",
+            },
+        },
+    )
+
+    assert response.status_code == 422
+    body = response.text.lower()
+    assert "uppercase" in body
+    assert "number" in body
+    assert "symbol" in body
+    # And the attempted password is not echoed back.
+    assert "alllowercaseletters" not in response.text
+
+
+def test_a_duplicate_owner_email_rolls_the_company_back(
+    service: AuthService, db: StubClient
+) -> None:
+    """A failed registration must not leave a company nobody can reach."""
+    from app.services.auth_service import RegistrationConflictError
+
+    _register(service, "First Ltd", "hr@first.example")
+    companies_before = len(db.store["companies"])
+
+    # Same owner email, different company: company_users.email is globally unique.
+    with pytest.raises(RegistrationConflictError):
+        service.register_company(
+            CompanyRegistrationRequest(
+                legal_name="Second Ltd",
+                contact_email="hr@second.example",
+                owner={
+                    "full_name": "Owner Person",
+                    "email": "owner+hr@first.example",
+                    "password": OWNER_PASSWORD,
+                },
+            )
+        )
+
+    assert len(db.store["companies"]) == companies_before
+    assert len(db.store["company_api_keys"]) == companies_before
+
+
+def test_duplicate_owner_email_gives_the_same_message_as_a_company_clash(
+    service: AuthService,
+) -> None:
+    """Otherwise registration becomes a way to test who already has an account."""
+    from app.services.auth_service import RegistrationConflictError
+
+    _register(service, "First Ltd", "hr@first.example")
+
+    with pytest.raises(RegistrationConflictError) as owner_clash:
+        service.register_company(
+            CompanyRegistrationRequest(
+                legal_name="Second Ltd",
+                contact_email="hr@second.example",
+                owner={
+                    "full_name": "Owner Person",
+                    "email": "owner+hr@first.example",
+                    "password": OWNER_PASSWORD,
+                },
+            )
+        )
+
+    assert "already registered" in str(owner_clash.value)

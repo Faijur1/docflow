@@ -15,6 +15,11 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.core.hashing import normalize_email, normalize_phone
+from app.core.password_policy import (
+    MAX_LENGTH as PASSWORD_MAX,
+    MIN_LENGTH as PASSWORD_MIN,
+    describe_failure,
+)
 
 # Mirrors the database constraints in 0002_companies.sql.
 _CIN_RE = re.compile(r"^[A-Z0-9]{21}$")
@@ -46,6 +51,37 @@ DEFAULT_SCOPES: tuple[ApiScope, ...] = (
 )
 
 
+class OwnerAccountInput(BaseModel):
+    """The person registering, who becomes the company's first user.
+
+    Without this, registration produced a company and an API key that no human
+    could sign in to - the API key is for machines, and there was no account
+    behind /login.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    full_name: Annotated[str, Field(min_length=1, max_length=200)]
+    email: EmailStr
+    # Never echoed back, never logged, and stored only as an Argon2id digest.
+    password: Annotated[str, Field(min_length=PASSWORD_MIN, max_length=PASSWORD_MAX)]
+
+    @field_validator("email")
+    @classmethod
+    def _normalize_owner_email(cls, value: str) -> str:
+        return normalize_email(value)
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, value: str) -> str:
+        # Names every unmet requirement, so the caller can say what is missing
+        # rather than just "invalid".
+        problem = describe_failure(value)
+        if problem:
+            raise ValueError(problem)
+        return value
+
+
 class CompanyRegistrationRequest(BaseModel):
     """Public registration payload. Rate-limited and unauthenticated."""
 
@@ -61,6 +97,9 @@ class CompanyRegistrationRequest(BaseModel):
     pan: Annotated[str | None, Field(default=None)]
     gstin: Annotated[str | None, Field(default=None)]
     verified_domain: Annotated[str | None, Field(default=None, max_length=253)]
+
+    # The first user of this company, created with the 'owner' role.
+    owner: OwnerAccountInput
 
     @field_validator("contact_email")
     @classmethod
@@ -166,9 +205,19 @@ class ApiKeyIssuedResponse(BaseModel):
     )
 
 
+class RegisteredOwner(BaseModel):
+    """The account created alongside the company. Carries no password."""
+
+    id: UUID
+    email: str
+    full_name: str
+    role: str
+
+
 class RegistrationResponse(BaseModel):
     company: CompanyPublic
     initial_key: ApiKeyIssuedResponse
+    owner: RegisteredOwner
 
 
 class AuthContextResponse(BaseModel):

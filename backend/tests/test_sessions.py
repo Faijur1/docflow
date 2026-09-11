@@ -154,7 +154,8 @@ class StubClient:
 
 
 COMPANY = "11111111-1111-1111-1111-111111111111"
-PASSWORD = "a-sufficiently-long-password"
+# Meets the shared policy: length, upper, lower, digit, symbol.
+PASSWORD = "Str0ng-Passw0rd!"
 
 
 @pytest.fixture

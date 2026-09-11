@@ -87,13 +87,20 @@ class AuthService:
 
     def register_company(
         self, payload: CompanyRegistrationRequest
-    ) -> tuple[dict, dict, str]:
-        """Create a company and its first API key.
+    ) -> tuple[dict, dict, str, dict]:
+        """Create a company, its first API key, and its first user.
 
-        Returns (company_row, api_key_row, plaintext_key). The company starts in
-        'pending_verification' and its key will NOT authenticate until an
-        operator verifies the company - issuance and authorisation are separate
-        concerns on purpose.
+        Returns (company_row, api_key_row, plaintext_key, owner_row).
+
+        All three are created together on purpose. Registering a company
+        without a user produced something nobody could sign in to: the API key
+        authenticates a machine, and there was no account behind the login
+        page. If any step fails the earlier ones are undone, so registration
+        never leaves a half-made company.
+
+        The company starts in 'pending_verification' and neither credential
+        will let it act until an operator verifies it - issuance and
+        authorisation are separate concerns.
         """
         company_data = {
             "legal_name": payload.legal_name,
@@ -132,11 +139,58 @@ class AuthService:
                 "Key issuance failed after company creation; rolling back company %s",
                 company["id"],
             )
-            self._db.table("companies").delete().eq("id", company["id"]).execute()
+            self._rollback_company(company["id"])
             raise
 
-        logger.info("Registered company %s", company["id"])
-        return company, api_key_row, plaintext
+        # Imported here rather than at module scope: user_service imports from
+        # this package, and a top-level import would be circular.
+        from app.services.user_service import DuplicateUserError, UserService
+
+        try:
+            owner = UserService(self._db).create_company_user(
+                company_id=UUID(company["id"]),
+                email=payload.owner.email,
+                full_name=payload.owner.full_name,
+                password=payload.owner.password,
+                role="owner",
+            )
+        except DuplicateUserError:
+            # Same generic answer as a duplicate company identifier. Saying
+            # "that address already has an account" would turn registration
+            # into a way to test who is already a customer.
+            logger.info("Registration conflict on the owner email")
+            self._rollback_company(company["id"])
+            raise RegistrationConflictError from None
+        except Exception:
+            logger.exception(
+                "Owner creation failed after company creation; rolling back company %s",
+                company["id"],
+            )
+            self._rollback_company(company["id"])
+            raise
+
+        logger.info(
+            "Registered company %s with owner %s", company["id"], owner["id"]
+        )
+        return company, api_key_row, plaintext, owner
+
+    def _rollback_company(self, company_id: str) -> None:
+        """Undo a partial registration.
+
+        PostgREST gives us no transaction across requests, so this is by hand.
+        company_api_keys and company_users both cascade from companies, so
+        deleting the company is sufficient.
+        """
+        try:
+            self._db.table("companies").delete().eq("id", company_id).execute()
+        except Exception:
+            # Worth knowing about: a company left in this state has no
+            # credentials and cannot be registered again under the same
+            # identifiers.
+            logger.error(
+                "Rollback failed for company %s; it may be orphaned", company_id,
+                exc_info=True,
+            )
 
     # -------------------------------------------------------------------------
     # API key issuance

@@ -16,6 +16,7 @@ from app.schemas.auth import (
     AuthContextResponse,
     CompanyPublic,
     CompanyRegistrationRequest,
+    RegisteredOwner,
     RegistrationResponse,
 )
 from app.services.auth_service import AuthService
@@ -49,13 +50,19 @@ def register_company(
     nowhere else, and will not authenticate until an operator verifies the
     company.
     """
-    company, key_row, plaintext = auth_service.register_company(payload)
+    company, key_row, plaintext, owner = auth_service.register_company(payload)
 
     return RegistrationResponse(
         company=CompanyPublic(**company),
         initial_key=ApiKeyIssuedResponse(
             key=ApiKeyPublic(**key_row),
             plaintext_key=plaintext,
+        ),
+        owner=RegisteredOwner(
+            id=owner["id"],
+            email=owner["email"],
+            full_name=owner["full_name"],
+            role=owner["role"],
         ),
     )
 

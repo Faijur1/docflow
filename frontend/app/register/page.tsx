@@ -25,8 +25,10 @@ import {
   Prose,
   SectionTitle,
 } from "@/components/ui";
+import { evaluatePassword } from "@/lib/passwordPolicy";
 import {
   RegistrationError,
+  canSubmit,
   registerCompany,
   validateAll,
   validateField,
@@ -43,6 +45,10 @@ const EMPTY: CompanyRegistrationInput = {
   pan: "",
   gstin: "",
   verified_domain: "",
+  owner_full_name: "",
+  owner_email: "",
+  owner_password: "",
+  owner_password_confirm: "",
 };
 
 export default function RegisterPage() {
@@ -160,6 +166,49 @@ export default function RegisterPage() {
             />
 
             <div className="mt-7 border-t border-line pt-6">
+              <SectionTitle>Your account</SectionTitle>
+              <p className="mt-1.5 text-[14px] leading-relaxed text-ink-muted">
+                This is the account you will sign in with. You become the owner
+                and can add colleagues later.
+              </p>
+
+              <Field
+                label="Your full name"
+                value={values.owner_full_name}
+                error={touched.owner_full_name ? errors.owner_full_name : undefined}
+                onChange={(v) => set("owner_full_name", v)}
+                onBlur={() => blur("owner_full_name")}
+                required
+                autoComplete="name"
+              />
+
+              <Field
+                label="Your email"
+                hint="You will sign in with this address."
+                type="email"
+                value={values.owner_email}
+                error={touched.owner_email ? errors.owner_email : undefined}
+                onChange={(v) => set("owner_email", v)}
+                onBlur={() => blur("owner_email")}
+                required
+                autoComplete="username"
+              />
+
+              <PasswordField
+                value={values.owner_password}
+                confirmValue={values.owner_password_confirm}
+                onChange={(v) => set("owner_password", v)}
+                onConfirmChange={(v) => set("owner_password_confirm", v)}
+                confirmError={
+                  touched.owner_password_confirm
+                    ? errors.owner_password_confirm
+                    : undefined
+                }
+                onConfirmBlur={() => blur("owner_password_confirm")}
+              />
+            </div>
+
+            <div className="mt-7 border-t border-line pt-6">
               <SectionTitle>Registration identifiers</SectionTitle>
               <p className="mt-1.5 text-[14px] leading-relaxed text-ink-muted">
                 All optional here, but we cannot verify your company without at
@@ -209,7 +258,7 @@ export default function RegisterPage() {
             )}
 
             <div className="mt-6">
-              <Button type="submit" busy={busy}>
+              <Button type="submit" busy={busy} disabled={!canSubmit(values)}>
                 Register company
               </Button>
             </div>
@@ -311,6 +360,34 @@ function RegistrationComplete({ result }: { result: RegistrationResult }) {
         </Card>
 
         <Card>
+          <SectionTitle>Your sign-in account</SectionTitle>
+          <p className="mt-1.5 text-[14px] leading-relaxed text-ink-muted">
+            You can sign in now with the password you just chose, though there
+            is little to do until your company is verified.
+          </p>
+          <dl className="mt-3 space-y-2">
+            <div className="flex flex-col gap-0.5 sm:flex-row sm:gap-4">
+              <dt className="w-32 shrink-0 text-[13px] font-medium uppercase tracking-wide text-ink-faint">
+                Email
+              </dt>
+              <dd className="text-[14px]">{result.owner.email}</dd>
+            </div>
+            <div className="flex flex-col gap-0.5 sm:flex-row sm:gap-4">
+              <dt className="w-32 shrink-0 text-[13px] font-medium uppercase tracking-wide text-ink-faint">
+                Role
+              </dt>
+              <dd className="text-[14px]">{result.owner.role}</dd>
+            </div>
+          </dl>
+          <a
+            href="/login"
+            className="mt-4 inline-block text-[15px] font-medium text-accent underline underline-offset-4 hover:text-accent-hover"
+          >
+            Go to sign in
+          </a>
+        </Card>
+
+        <Card>
           <SectionTitle>Your company reference</SectionTitle>
           <p className="mt-1.5 text-[14px] text-ink-muted">
             Quote this if you contact us about your registration.
@@ -321,6 +398,122 @@ function RegistrationComplete({ result }: { result: RegistrationResult }) {
         </Card>
       </div>
     </Page>
+  );
+}
+
+function PasswordField({
+  value,
+  confirmValue,
+  onChange,
+  onConfirmChange,
+  confirmError,
+  onConfirmBlur,
+}: {
+  value: string;
+  confirmValue: string;
+  onChange: (value: string) => void;
+  onConfirmChange: (value: string) => void;
+  confirmError?: string;
+  onConfirmBlur: () => void;
+}) {
+  const id = useId();
+  const confirmId = useId();
+  const [reveal, setReveal] = useState(false);
+
+  const requirements = evaluatePassword(value);
+  const allMet = requirements.every((r) => r.met);
+  const matches = value.length > 0 && value === confirmValue;
+
+  return (
+    <div className="mt-5">
+      <div className="flex items-baseline justify-between gap-3">
+        <label htmlFor={id} className="block text-[15px] font-medium">
+          Password
+        </label>
+        <button
+          type="button"
+          onClick={() => setReveal((v) => !v)}
+          className="text-[13px] font-medium text-accent underline underline-offset-4 hover:text-accent-hover"
+        >
+          {reveal ? "Hide" : "Show"}
+        </button>
+      </div>
+
+      <input
+        id={id}
+        type={reveal ? "text" : "password"}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        autoComplete="new-password"
+        spellCheck={false}
+        required
+        aria-describedby={`${id}-requirements`}
+        className="mt-2 w-full rounded-md border border-line bg-surface px-3.5 py-2.5 text-[15px]"
+      />
+
+      {/* The checklist is the point: show which rule is unmet, rather than a
+          single "invalid password" nobody can act on. */}
+      <ul
+        id={`${id}-requirements`}
+        aria-live="polite"
+        className="mt-3 space-y-1.5 rounded-md border border-line bg-canvas p-3"
+      >
+        {requirements.map((requirement) => (
+          <li
+            key={requirement.key}
+            className={`flex items-start gap-2 text-[13px] leading-relaxed ${
+              requirement.met ? "text-success" : "text-ink-muted"
+            }`}
+          >
+            <span aria-hidden="true" className="mt-[1px] w-3.5 shrink-0">
+              {requirement.met ? "✓" : "•"}
+            </span>
+            <span>
+              {requirement.label}
+              <span className="sr-only">
+                {requirement.met ? " - met" : " - still needed"}
+              </span>
+            </span>
+          </li>
+        ))}
+      </ul>
+
+      <div className="mt-4">
+        <label htmlFor={confirmId} className="block text-[15px] font-medium">
+          Confirm password
+        </label>
+        <input
+          id={confirmId}
+          type={reveal ? "text" : "password"}
+          value={confirmValue}
+          onChange={(event) => onConfirmChange(event.target.value)}
+          onBlur={onConfirmBlur}
+          autoComplete="new-password"
+          spellCheck={false}
+          required
+          aria-invalid={confirmError ? true : undefined}
+          aria-describedby={`${confirmId}-state`}
+          className={`mt-2 w-full rounded-md border bg-surface px-3.5 py-2.5 text-[15px] ${
+            confirmError ? "border-danger" : "border-line"
+          }`}
+        />
+        <p
+          id={`${confirmId}-state`}
+          aria-live="polite"
+          className={`mt-1.5 text-[13px] ${
+            confirmError ? "text-danger" : matches ? "text-success" : "text-ink-faint"
+          }`}
+        >
+          {confirmError
+            ? confirmError
+            : matches && allMet
+              ? "Passwords match."
+              : confirmValue.length > 0 && !matches
+                ? "Both passwords must match."
+                : ""}
+        </p>
+      </div>
+    </div>
   );
 }
 

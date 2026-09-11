@@ -7,6 +7,8 @@
  * authority, and anything that slips past this is still rejected there.
  */
 
+import { passwordIsAcceptable, unmetRequirements } from "./passwordPolicy";
+
 export interface CompanyRegistrationInput {
   legal_name: string;
   contact_email: string;
@@ -15,6 +17,13 @@ export interface CompanyRegistrationInput {
   pan?: string;
   gstin?: string;
   verified_domain?: string;
+  // The person registering, who becomes the first company user. Without this,
+  // registration produced a company and an API key that nobody could sign in
+  // to - the key authenticates a machine, not a person.
+  owner_full_name: string;
+  owner_email: string;
+  owner_password: string;
+  owner_password_confirm: string;
 }
 
 export interface RegisteredCompany {
@@ -31,9 +40,17 @@ export interface IssuedKey {
   warning: string;
 }
 
+export interface RegisteredOwner {
+  id: string;
+  email: string;
+  full_name: string;
+  role: string;
+}
+
 export interface RegistrationResult {
   company: RegisteredCompany;
   initial_key: IssuedKey;
+  owner: RegisteredOwner;
 }
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_URL ?? "").replace(/\/+$/, "");
@@ -91,6 +108,24 @@ export function validateField(
         return "A GSTIN is 15 characters starting with two digits.";
       return undefined;
 
+    case "owner_full_name":
+      if (!value) return "Enter the name of the person who will manage this account.";
+      if (value.length > 200) return "Name must be 200 characters or fewer.";
+      return undefined;
+
+    case "owner_email":
+      if (!value) return "Enter the email address you will sign in with.";
+      if (!EMAIL.test(value)) return "That doesn't look like an email address.";
+      return undefined;
+
+    case "owner_password": {
+      if (!value) return "Choose a password.";
+      const missing = unmetRequirements(value);
+      // Name every unmet rule, so someone is not fixing one at a time.
+      if (missing.length) return `Still needed: ${missing.join(", ").toLowerCase()}.`;
+      return undefined;
+    }
+
     case "verified_domain":
       if (!value) return undefined;
       if (!DOMAIN.test(value.toLowerCase().replace(/^www\./, "")))
@@ -108,7 +143,24 @@ export function validateAll(input: CompanyRegistrationInput): FieldErrors {
     const message = validateField(field, input[field] ?? "");
     if (message) errors[field] = message;
   });
+
+  // Checked across two fields, so it cannot live in validateField.
+  if (input.owner_password && input.owner_password !== input.owner_password_confirm) {
+    errors.owner_password_confirm = "Both passwords must match.";
+  }
   return errors;
+}
+
+/** True when the form may be submitted. */
+export function canSubmit(input: CompanyRegistrationInput): boolean {
+  return (
+    Boolean(input.legal_name.trim()) &&
+    Boolean(input.contact_email.trim()) &&
+    Boolean(input.owner_full_name.trim()) &&
+    Boolean(input.owner_email.trim()) &&
+    passwordIsAcceptable(input.owner_password) &&
+    input.owner_password === input.owner_password_confirm
+  );
 }
 
 export function normalisePhone(value: string): string {
@@ -136,9 +188,16 @@ export async function registerCompany(
 
   // Send only fields the caller actually filled in; the API rejects unknown or
   // empty-string values for optional identifiers.
-  const body: Record<string, string> = {
+  const body: Record<string, unknown> = {
     legal_name: input.legal_name.trim(),
     contact_email: input.contact_email.trim().toLowerCase(),
+    owner: {
+      full_name: input.owner_full_name.trim(),
+      email: input.owner_email.trim().toLowerCase(),
+      // Sent once, over HTTPS, and stored server-side only as an Argon2 digest.
+      // Never placed in a URL, a log, or browser storage.
+      password: input.owner_password,
+    },
   };
   if (input.contact_phone?.trim()) body.contact_phone = normalisePhone(input.contact_phone);
   if (input.cin?.trim()) body.cin = input.cin.trim().toUpperCase();
@@ -187,10 +246,20 @@ export async function registerCompany(
 
     if (response.status === 422 && Array.isArray(error?.details)) {
       const fieldErrors: FieldErrors = {};
+      // The API reports nested locations as "owner.password"; the form uses
+      // flat keys, so they are mapped rather than silently dropped - an
+      // unmapped error would leave the field unmarked and the person stuck.
+      const FIELD_MAP: Record<string, keyof CompanyRegistrationInput> = {
+        "owner.password": "owner_password",
+        "owner.email": "owner_email",
+        "owner.full_name": "owner_full_name",
+      };
       for (const detail of error.details as { field?: string; reason?: string }[]) {
-        if (detail.field && detail.reason) {
-          fieldErrors[detail.field as keyof CompanyRegistrationInput] = detail.reason;
-        }
+        if (!detail.field || !detail.reason) continue;
+        const key =
+          FIELD_MAP[detail.field] ??
+          (detail.field as keyof CompanyRegistrationInput);
+        fieldErrors[key] = detail.reason;
       }
       throw new RegistrationError(
         "Please check the highlighted fields.",

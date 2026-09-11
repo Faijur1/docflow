@@ -29,6 +29,7 @@ from supabase import Client
 from app.core.config import settings
 from app.core.exceptions import DocFlowError
 from app.core.hashing import hash_secret, normalize_email
+from app.core.password_policy import describe_failure
 from app.core.hashing import _hasher as _argon2  # single configured hasher
 
 logger = logging.getLogger(__name__)
@@ -347,14 +348,12 @@ class UserService:
 
     @staticmethod
     def _assert_password_acceptable(password: str) -> None:
-        """Length over composition rules.
+        """Apply the shared policy, naming whatever is missing.
 
-        Character-class requirements push people towards predictable
-        substitutions; length is what actually costs an attacker. 12 characters
-        is the floor, with a ceiling so a very long input cannot be used to make
-        hashing expensive.
+        One module owns the rules so the API, the CLI, and this service cannot
+        drift apart - a looser check in one of them would create accounts the
+        others refuse.
         """
-        if len(password) < 12:
-            raise DocFlowError("Choose a password of at least 12 characters.")
-        if len(password) > 256:
-            raise DocFlowError("Passwords must be 256 characters or fewer.")
+        problem = describe_failure(password)
+        if problem:
+            raise DocFlowError(problem)

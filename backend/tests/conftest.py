@@ -58,3 +58,18 @@ def no_swallowed_constraint_violations():
             f"Code wrote {len(recorded)} row(s) the database would reject:"
             f"\n  - {details}"
         )
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiters():
+    """Stop one test's rate-limit budget affecting the next.
+
+    The limiters are module-level singletons shared by every test in the
+    process, so a test that deliberately exhausts a budget was changing the
+    outcome of unrelated tests that happened to run after it.
+    """
+    from app.core.rate_limit import reset_all_limiters
+
+    reset_all_limiters()
+    yield
+    reset_all_limiters()

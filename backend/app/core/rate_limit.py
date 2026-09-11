@@ -33,6 +33,20 @@ class _Window:
     resets_at: float = 0.0
 
 
+# Every limiter built in this process. Exists so a test suite can reset the
+# counters between tests: the limiters are module-level singletons, so without
+# this one test exhausting a budget silently changes the outcome of the next.
+_INSTANCES: list["FixedWindowLimiter"] = []
+
+
+def reset_all_limiters() -> None:
+    """Clear every limiter's counters. For tests only."""
+    for limiter in _INSTANCES:
+        with limiter._lock:  # noqa: SLF001 - same module
+            limiter._buckets.clear()
+            limiter._last_cleanup = 0.0
+
+
 @dataclass
 class FixedWindowLimiter:
     """Fixed-window counter keyed by an arbitrary string."""
@@ -43,6 +57,9 @@ class FixedWindowLimiter:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     # Housekeeping so a long-running process does not accumulate dead keys.
     _last_cleanup: float = 0.0
+
+    def __post_init__(self) -> None:
+        _INSTANCES.append(self)
 
     def check(self, key: str) -> tuple[bool, int]:
         """Record a hit. Returns (allowed, seconds_until_reset)."""
