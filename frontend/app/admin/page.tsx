@@ -45,6 +45,10 @@ export default function AdminPage() {
   const [admin, setAdmin] = useState<AdminSession | null>(null);
   const [checking, setChecking] = useState(true);
 
+  // Stable identity: ReviewQueue lists this in a useCallback dependency that
+  // drives a load effect, and a fresh arrow each render would re-run it.
+  const signOut = useCallback(() => setAdmin(null), []);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -74,7 +78,7 @@ export default function AdminPage() {
     return <AdminLogin onSignedIn={setAdmin} />;
   }
 
-  return <ReviewQueue admin={admin} onSignedOut={() => setAdmin(null)} />;
+  return <ReviewQueue admin={admin} onSignedOut={signOut} />;
 }
 
 // -----------------------------------------------------------------------------
@@ -192,18 +196,32 @@ function ReviewQueue({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const load = useCallback(async (status: string) => {
-    setCompanies(null);
-    setError(null);
-    try {
-      const page = await listCompanies(status);
-      setCompanies(page.companies);
-    } catch (caught) {
-      setError(
-        caught instanceof PortalError ? caught.message : "Could not load companies.",
-      );
-    }
-  }, []);
+  // An expired admin session must return to the sign-in form, not sit behind a
+  // generic "could not load" message. Admin sessions are short by design, so
+  // expiry during a review is the normal case rather than an edge one - and a
+  // reviewer who cannot tell "signed out" from "something broke" will retry the
+  // same failing action instead of signing in again.
+  const load = useCallback(
+    async (status: string) => {
+      setCompanies(null);
+      setError(null);
+      try {
+        const page = await listCompanies(status);
+        setCompanies(page.companies);
+      } catch (caught) {
+        if (caught instanceof PortalError && caught.isUnauthenticated) {
+          onSignedOut();
+          return;
+        }
+        setError(
+          caught instanceof PortalError
+            ? caught.message
+            : "Could not load companies.",
+        );
+      }
+    },
+    [onSignedOut],
+  );
 
   useEffect(() => {
     void load(queue);
@@ -285,6 +303,7 @@ function ReviewQueue({
               void load(queue);
             }}
             onError={setError}
+            onSessionExpired={onSignedOut}
           />
         ))}
       </div>
@@ -298,10 +317,12 @@ function CompanyCard({
   company,
   onDecided,
   onError,
+  onSessionExpired,
 }: {
   company: CompanyReview;
   onDecided: (message: string) => void;
   onError: (message: string) => void;
+  onSessionExpired: () => void;
 }) {
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -328,6 +349,13 @@ function CompanyCard({
       onDecided(`${company.legal_name}: ${decision}.`);
       setReason("");
     } catch (caught) {
+      // Worth separating from a generic failure: "the decision failed" invites
+      // clicking Approve again, and approving a company is the single most
+      // privileged action in the product. Say plainly that the session ended.
+      if (caught instanceof PortalError && caught.isUnauthenticated) {
+        onSessionExpired();
+        return;
+      }
       onError(
         caught instanceof PortalError ? caught.message : "The decision failed.",
       );

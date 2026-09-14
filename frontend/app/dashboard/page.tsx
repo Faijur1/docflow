@@ -94,6 +94,12 @@ export default function DashboardPage() {
     };
   }, [router]);
 
+  // Stable identity: TransferList lists this in a useCallback dependency, and a
+  // fresh arrow on every render would re-run the load effect in a loop.
+  const goToLogin = useCallback(() => {
+    router.replace("/login");
+  }, [router]);
+
   const signOut = async () => {
     try {
       await logout();
@@ -135,7 +141,13 @@ export default function DashboardPage() {
 
         {!verified && <PendingBanner status={session.company_status} />}
 
-        {verified && <TransferList companyId={session.company_id} />}
+        {verified && (
+          <TransferList
+            companyId={session.company_id}
+            onSession={setSession}
+            onUnauthenticated={goToLogin}
+          />
+        )}
 
         <Card>
           <SectionTitle>Company</SectionTitle>
@@ -167,7 +179,15 @@ export default function DashboardPage() {
 // Transfers
 // -----------------------------------------------------------------------------
 
-function TransferList({ companyId }: { companyId: string }) {
+function TransferList({
+  companyId,
+  onSession,
+  onUnauthenticated,
+}: {
+  companyId: string;
+  onSession: (session: Session) => void;
+  onUnauthenticated: () => void;
+}) {
   const [tab, setTab] = useState<string>("");
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<{ rows: Transfer[]; total: number } | null>(
@@ -175,24 +195,43 @@ function TransferList({ companyId }: { companyId: string }) {
   );
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async (status: string, from: number) => {
-    setPage(null);
-    setError(null);
-    try {
-      const result = await listTransfers({
-        status: status || undefined,
-        limit: PAGE_SIZE,
-        offset: from,
-      });
-      setPage({ rows: result.transfers, total: result.total });
-    } catch (caught) {
-      setError(
-        caught instanceof PortalError
-          ? caught.message
-          : "Could not load your transfers.",
-      );
-    }
-  }, []);
+  // The session is re-read with every load, not once when the page mounted.
+  //
+  // Each row says which side of its transfer you are on, and that is derived
+  // from the signed-in company id. Signing in as a different company in another
+  // tab replaces the cookie, so a page still holding the previous id labels
+  // every row from the wrong side - confidently, and with no visible sign that
+  // anything is stale. The rows and the identity they are described against
+  // have to arrive together.
+  const load = useCallback(
+    async (status: string, from: number) => {
+      setPage(null);
+      setError(null);
+      try {
+        const [who, result] = await Promise.all([
+          currentSession(),
+          listTransfers({
+            status: status || undefined,
+            limit: PAGE_SIZE,
+            offset: from,
+          }),
+        ]);
+        onSession(who);
+        setPage({ rows: result.transfers, total: result.total });
+      } catch (caught) {
+        if (caught instanceof PortalError && caught.isUnauthenticated) {
+          onUnauthenticated();
+          return;
+        }
+        setError(
+          caught instanceof PortalError
+            ? caught.message
+            : "Could not load your transfers.",
+        );
+      }
+    },
+    [onSession, onUnauthenticated],
+  );
 
   useEffect(() => {
     void load(tab, offset);

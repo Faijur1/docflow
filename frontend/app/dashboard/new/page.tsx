@@ -25,7 +25,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import {
   Button,
@@ -35,17 +35,111 @@ import {
   PageTitle,
   Prose,
   SectionTitle,
+  Skeleton,
 } from "@/components/ui";
 import { DOCUMENT_TYPES } from "@/components/transfers";
 import {
   PortalError,
   createTransfer,
+  currentSession,
   lookupCompanies,
   type DirectoryCompany,
   type DocumentType,
+  type Session,
 } from "@/lib/portal";
 
+/**
+ * Guards the form behind the same check every other protected page makes.
+ *
+ * This page previously rendered to anyone who reached the URL. The backend
+ * always refused the submission, so nothing leaked outward - but the person
+ * only found out after typing in a third party's name, email and employment
+ * dates. Collecting someone else's personal data into a form that cannot
+ * succeed is the part worth preventing, not the failed request.
+ *
+ * An unverified company is told why rather than being allowed to fill it in:
+ * the API would refuse the transfer, and discovering that at the end is the
+ * same trap one step later.
+ */
 export default function NewTransferPage() {
+  const router = useRouter();
+  const [session, setSession] = useState<Session | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const who = await currentSession();
+        if (!cancelled) setSession(who);
+      } catch (caught) {
+        if (cancelled) return;
+        if (caught instanceof PortalError && caught.isUnauthenticated) {
+          router.replace("/login");
+          return;
+        }
+        setError(
+          caught instanceof PortalError
+            ? caught.message
+            : "Could not load your account.",
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [router]);
+
+  if (error) {
+    return (
+      <Page>
+        <div className="space-y-4">
+          <Notice tone="error">{error}</Notice>
+          <BackLink />
+        </div>
+      </Page>
+    );
+  }
+
+  if (!session) {
+    return (
+      <Page>
+        <Skeleton />
+      </Page>
+    );
+  }
+
+  if (session.company_status !== "verified") {
+    return (
+      <Page>
+        <div className="space-y-4">
+          <PageTitle>New transfer request</PageTitle>
+          <Notice tone="warning" title="Your company is not verified yet">
+            Transfer requests can only be raised once your registration is
+            approved. We check your registration identifiers against public
+            records and email you the outcome.
+          </Notice>
+          <BackLink />
+        </div>
+      </Page>
+    );
+  }
+
+  return <NewTransferForm />;
+}
+
+function BackLink() {
+  return (
+    <Link
+      href="/dashboard"
+      className="inline-flex text-[14px] font-medium text-accent underline underline-offset-4 hover:text-accent-hover"
+    >
+      &larr; Back to transfers
+    </Link>
+  );
+}
+
+function NewTransferForm() {
   const router = useRouter();
 
   const [company, setCompany] = useState<DirectoryCompany | null>(null);
