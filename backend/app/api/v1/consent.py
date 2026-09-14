@@ -15,7 +15,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request, status
 
-from app.api.deps import CurrentCompany, RequireScope, get_audit_service, get_db_client
+from app.api.deps import CurrentCompany, get_audit_service, get_db_client, require_verified_company, RequireScope
 from app.core.config import settings
 from app.core.rate_limit import RateLimit
 from app.schemas.consent import (
@@ -87,6 +87,7 @@ def _client_ip(request: Request) -> str | None:
     response_model=ConsentRequestCreated,
     status_code=status.HTTP_201_CREATED,
     summary="Ask an employee for consent on a transfer",
+    dependencies=[Depends(require_verified_company)],
 )
 def create_consent_request(
     payload: ConsentRequestCreate,
@@ -122,6 +123,7 @@ def create_consent_request(
     "/status/{transfer_id}",
     response_model=ConsentStatusResponse,
     summary="Check consent status for a transfer",
+    dependencies=[Depends(require_verified_company)],
 )
 def get_consent_status(
     transfer_id: UUID,

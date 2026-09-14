@@ -518,6 +518,22 @@ def test_cannot_transfer_from_unverified_company(service: TransferService) -> No
         )
 
 
+def test_unverified_company_cannot_request_a_transfer(service: TransferService) -> None:
+    """The REQUESTING side must be verified too, not only the releasing side.
+
+    Only from_company was checked, so an unverified company could name itself as
+    the recipient of another person's employment documents and start the consent
+    flow - verification being exactly the control that decides who may receive
+    them. The route now carries the gate as well; this covers the service, which
+    jobs and scripts reach without passing through a router.
+    """
+    with pytest.raises(CompanyNotEligibleError):
+        service.create_transfer(
+            payload=_payload(from_company_id=uuid.UUID(OLD_CO)),
+            requesting_company_id=uuid.UUID(UNVERIFIED_CO),
+        )
+
+
 def test_unknown_and_unverified_company_give_the_same_error(
     service: TransferService,
 ) -> None:

@@ -259,7 +259,7 @@ def RequireScope(scope: str):
     return dependency
 
 
-def RequireVerifiedCompany():
+def RequireVerifiedCompany():  # noqa: N802  (dependency factory, not a class)
     """Enforce the verification gate on anything that moves employee data.
 
     An unverified company can sign in and see its own status - and nothing else.
@@ -282,6 +282,17 @@ def RequireVerifiedCompany():
         return context
 
     return dependency
+
+
+# One shared instance, applied as a route-level dependency.
+#
+# A singleton rather than RequireVerifiedCompany() per route: FastAPI caches a
+# dependency's result per request by the callable's identity, so a fresh closure
+# on every route would re-run the check for no benefit. It also gives the gate
+# one importable name, which is what makes "is this endpoint gated?" answerable
+# by grep - the previous arrangement had the factory defined and applied nowhere,
+# and nothing pointed that out.
+require_verified_company = RequireVerifiedCompany()
 
 
 def require_tenant_match(context: AuthContext, *company_ids: UUID | str | None) -> None:

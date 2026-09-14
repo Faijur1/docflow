@@ -18,9 +18,10 @@ from fastapi import APIRouter, Depends, Header, Query, Request, status
 from app.api.deps import (
     AuthenticationError,
     CurrentCompany,
-    RequireScope,
     get_audit_service,
     get_db_client,
+    require_verified_company,
+    RequireScope,
 )
 from app.core.config import settings
 from app.core.rate_limit import RateLimit
@@ -114,6 +115,7 @@ def _record_oversight_access(
     "/entries",
     response_model=AuditPage,
     summary="Query this company's audit trail",
+    dependencies=[Depends(require_verified_company)],
 )
 def query_audit_trail(
     context: Annotated[CurrentCompany, Depends(RequireScope("audit:read"))],
@@ -161,6 +163,7 @@ def query_audit_trail(
     "/transfers/{transfer_id}",
     response_model=list[AuditEntryPublic],
     summary="Full audit history for one transfer",
+    dependencies=[Depends(require_verified_company)],
 )
 def transfer_audit_trail(
     transfer_id: UUID,
@@ -184,7 +187,7 @@ def transfer_audit_trail(
     "/consents/{consent_id}/verify",
     response_model=ConsentRecordVerification,
     summary="Verify one consent record",
-    dependencies=[Depends(limit_verification)],
+    dependencies=[Depends(require_verified_company), Depends(limit_verification)],
 )
 def verify_consent_record(
     consent_id: UUID,

@@ -12,7 +12,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, status
 
-from app.api.deps import CurrentCompany, RequireScope, get_audit_service, get_db_client
+from app.api.deps import CurrentCompany, get_audit_service, get_db_client, require_verified_company, RequireScope
 from app.schemas.transfer import (
     CompanyDirectoryEntry,
     DocumentReceiptBatch,
@@ -62,6 +62,7 @@ def _request_id(request: Request) -> str | None:
     "/companies/lookup",
     response_model=list[CompanyDirectoryEntry],
     summary="Find a verified company to transfer from",
+    dependencies=[Depends(require_verified_company)],
 )
 def lookup_companies(
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
@@ -89,6 +90,7 @@ def lookup_companies(
     response_model=TransferPublic,
     status_code=status.HTTP_201_CREATED,
     summary="Create a transfer request",
+    dependencies=[Depends(require_verified_company)],
 )
 def create_transfer(
     payload: TransferCreateRequest,
@@ -118,6 +120,7 @@ def create_transfer(
     "",
     response_model=TransferListResponse,
     summary="List this company's transfers",
+    dependencies=[Depends(require_verified_company)],
 )
 def list_transfers(
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
@@ -145,6 +148,7 @@ def list_transfers(
     "/{transfer_id}",
     response_model=TransferPublic,
     summary="Get one transfer",
+    dependencies=[Depends(require_verified_company)],
 )
 def get_transfer(
     transfer_id: UUID,
@@ -165,6 +169,7 @@ def get_transfer(
     "/{transfer_id}/start",
     response_model=TransferStartResponse,
     summary="Begin releasing documents",
+    dependencies=[Depends(require_verified_company)],
 )
 def start_transfer(
     transfer_id: UUID,
@@ -193,6 +198,7 @@ def start_transfer(
     "/{transfer_id}/receipts",
     response_model=TransferPublic,
     summary="Report what was sent or received",
+    dependencies=[Depends(require_verified_company)],
 )
 def file_receipts(
     transfer_id: UUID,
@@ -224,6 +230,7 @@ def file_receipts(
     "/{transfer_id}/complete",
     response_model=TransferPublic,
     summary="Mark a transfer complete",
+    dependencies=[Depends(require_verified_company)],
 )
 def complete_transfer(
     transfer_id: UUID,
@@ -247,6 +254,7 @@ def complete_transfer(
     "/{transfer_id}/fail",
     response_model=TransferPublic,
     summary="Report a transfer failure",
+    dependencies=[Depends(require_verified_company)],
 )
 def fail_transfer(
     transfer_id: UUID,
@@ -273,6 +281,7 @@ def fail_transfer(
     "/{transfer_id}/cancel",
     response_model=TransferPublic,
     summary="Cancel a transfer",
+    dependencies=[Depends(require_verified_company)],
 )
 def cancel_transfer(
     transfer_id: UUID,

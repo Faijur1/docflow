@@ -194,6 +194,24 @@ class TransferService:
         if payload.from_company_id == requesting_company_id:
             raise CompanyNotEligibleError("A company cannot transfer to itself.")
 
+        # BOTH parties must be verified, not just the one being asked.
+        #
+        # Only from_company was checked here, which meant an unverified company
+        # could name itself as the recipient of someone's employment documents
+        # and start the consent flow - verification being precisely the control
+        # that decides who may receive them. The router now gates this too; the
+        # check is repeated here because the service is reachable from jobs and
+        # scripts that never pass through a router, and this is the function
+        # that was demonstrably exploitable.
+        requesting_company = self._get_company(requesting_company_id)
+        if requesting_company["status"] != "verified":
+            logger.warning(
+                "Company %s in status %s attempted to create a transfer",
+                requesting_company_id,
+                requesting_company["status"],
+            )
+            raise CompanyNotEligibleError()
+
         from_company = self._get_company(payload.from_company_id)
         if from_company["status"] != "verified":
             # Same message whether the company is missing or merely unverified,
