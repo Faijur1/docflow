@@ -42,6 +42,7 @@ from supabase import Client
 
 from app.core.config import settings
 from app.core.exceptions import NotFoundError, PermissionDeniedError
+from app.core.rate_limit import FixedWindowLimiter, RateLimitExceeded
 from app.core.sessions import InvalidSessionError, read_session
 from app.db.session import get_db
 from app.services.audit_service import AuditService
@@ -280,6 +281,31 @@ def RequireVerifiedCompany():  # noqa: N802  (dependency factory, not a class)
                 "review is complete."
             )
         return context
+
+    return dependency
+
+
+def RateLimitByCompany(limit: int, window_seconds: int, bucket: str):  # noqa: N802
+    """Rate limit keyed by the authenticated company rather than by IP address.
+
+    The IP-keyed limiter in core.rate_limit is the right tool for endpoints
+    reached before anyone is known - sign-in, registration, the employee's
+    consent portal. It is the wrong tool once the caller is authenticated: an
+    API client can change egress address at will, so an IP budget barely
+    constrains the party whose identity we actually hold.
+
+    Lives here rather than in core.rate_limit because it needs CurrentCompany,
+    and core must not import from api.
+    """
+    limiter = FixedWindowLimiter(limit=limit, window_seconds=window_seconds)
+
+    def dependency(context: CurrentCompany) -> None:
+        allowed, retry_after = limiter.check(f"{bucket}:{context.company_id}")
+        if not allowed:
+            logger.info(
+                "Company %s exhausted its %s budget", context.company_id, bucket
+            )
+            raise RateLimitExceeded(retry_after)
 
     return dependency
 

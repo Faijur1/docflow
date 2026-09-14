@@ -15,7 +15,14 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request, status
 
-from app.api.deps import CurrentCompany, get_audit_service, get_db_client, require_verified_company, RequireScope
+from app.api.deps import (
+    CurrentCompany,
+    RateLimitByCompany,
+    RequireScope,
+    get_audit_service,
+    get_db_client,
+    require_verified_company,
+)
 from app.core.config import settings
 from app.core.rate_limit import RateLimit
 from app.schemas.consent import (
@@ -52,6 +59,17 @@ limit_otp_send = RateLimit(limit=5, window_seconds=300, bucket="consent_otp_send
 limit_otp_verify = RateLimit(limit=10, window_seconds=300, bucket="consent_verify")
 limit_withdrawal = RateLimit(limit=5, window_seconds=3600, bucket="consent_withdraw")
 
+# Keyed by the authenticated company, not by IP: the caller here is known,
+# and an API client can change egress address whenever it likes. This bounds
+# one company across ALL its transfers - the per-transfer ceiling that
+# protects an individual employee lives in the service, where it can be
+# counted durably rather than in this process's memory.
+limit_consent_requests = RateLimitByCompany(
+    limit=settings.RATE_LIMIT_CONSENT_REQUEST_PER_HOUR,
+    window_seconds=3600,
+    bucket="consent_request",
+)
+
 # The consent token is a URL path segment, so it is constrained to the exact
 # shape secrets.token_urlsafe(32) produces. Anything else is rejected before it
 # reaches a database query.
@@ -87,7 +105,7 @@ def _client_ip(request: Request) -> str | None:
     response_model=ConsentRequestCreated,
     status_code=status.HTTP_201_CREATED,
     summary="Ask an employee for consent on a transfer",
-    dependencies=[Depends(require_verified_company)],
+    dependencies=[Depends(require_verified_company), Depends(limit_consent_requests)],
 )
 def create_consent_request(
     payload: ConsentRequestCreate,

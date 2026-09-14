@@ -35,6 +35,7 @@ from app.core.otp import (
     mask_phone,
     verify_otp,
 )
+from app.core.rate_limit import RateLimitExceeded
 from app.services.audit_service import AuditService
 from app.services.consent_notice import (
     CURRENT_NOTICE_VERSION,
@@ -184,6 +185,8 @@ class ConsentService:
                 f"Consent cannot be requested for a transfer that is "
                 f"'{transfer['status']}'."
             )
+
+        self._enforce_request_budget(transfer_id)
 
         employee = self._get_employee(transfer["employee_ref_id"])
 
@@ -862,6 +865,75 @@ class ConsentService:
             .is_("consumed_at", "null")
             .execute()
         )
+
+    def _enforce_request_budget(self, transfer_id: UUID) -> None:
+        """Cap how many consent requests one transfer may generate.
+
+        WHY THIS IS COUNTED IN THE DATABASE, NOT IN MEMORY
+        --------------------------------------------------
+        The employee is a third party. They did not ask to be emailed, they
+        cannot opt out, and they have no account here - so the ceiling on mail
+        sent to them has to hold across process restarts and across every
+        instance serving traffic. The in-process limiter does neither; it is
+        the right tool for a caller-facing budget and the wrong one for this.
+
+        WHY THE TOKEN ROWS ARE THE RIGHT EVIDENCE
+        -----------------------------------------
+        Asking again invalidates the previous token and mints a new one, and
+        OTP_MAX_SENDS is counted per token - so re-requesting resets the only
+        cap that existed, and an authenticated company could loop the endpoint
+        indefinitely. Superseded tokens are marked invalidated rather than
+        deleted, so every past mint leaves a row behind. Counting those rows
+        means the attack writes its own evidence, and no amount of re-minting
+        can lower the count.
+        """
+        window_start = datetime.now(timezone.utc) - timedelta(
+            minutes=settings.CONSENT_REQUEST_WINDOW_MINUTES
+        )
+
+        recent = (
+            self._db.table("consent_tokens")
+            .select("created_at")
+            .eq("transfer_id", str(transfer_id))
+            .eq("purpose", "grant")
+            .gte("created_at", window_start.isoformat())
+            .execute()
+        ).data
+
+        if len(recent) < settings.CONSENT_REQUEST_MAX_PER_TRANSFER:
+            return
+
+        # Retry when the oldest request in the window falls out of it.
+        oldest = min(
+            (self._parse_moment(row.get("created_at")) for row in recent),
+            default=None,
+        )
+        if oldest is None:
+            retry_after = settings.CONSENT_REQUEST_WINDOW_MINUTES * 60
+        else:
+            resets_at = oldest + timedelta(
+                minutes=settings.CONSENT_REQUEST_WINDOW_MINUTES
+            )
+            retry_after = max(
+                1, int((resets_at - datetime.now(timezone.utc)).total_seconds())
+            )
+
+        logger.warning(
+            "Consent request budget exhausted for transfer %s (%s in window)",
+            transfer_id,
+            len(recent),
+        )
+        raise RateLimitExceeded(retry_after)
+
+    @staticmethod
+    def _parse_moment(value: str | None) -> datetime | None:
+        if not value:
+            return None
+        try:
+            moment = datetime.fromisoformat(value)
+        except (ValueError, TypeError):
+            return None
+        return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
     def _invalidate_live_tokens(
         self, *, transfer_id: UUID, purpose: str, reason: str

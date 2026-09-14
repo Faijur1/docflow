@@ -61,6 +61,17 @@ class Settings(BaseSettings):
     # A lockout that expires would let an attacker grind the 10^6 space.
     OTP_MAX_ATTEMPTS: int = Field(default=5, ge=3, le=10)
     OTP_MAX_SENDS: int = Field(default=3, ge=1, le=10)
+    # How many consent requests one TRANSFER may generate in a window.
+    #
+    # OTP_MAX_SENDS caps resends per token, which sounds like it bounds the mail
+    # an employee receives - it does not. Asking for consent again invalidates
+    # the old token and mints a new one, and the new token starts with a fresh
+    # allowance. The cap below is keyed to the transfer instead, so re-minting
+    # cannot reset it. The employee is a third party who never asked to be
+    # emailed at all, which is why this is bounded per person rather than only
+    # per caller.
+    CONSENT_REQUEST_MAX_PER_TRANSFER: int = Field(default=3, ge=1, le=20)
+    CONSENT_REQUEST_WINDOW_MINUTES: int = Field(default=60, ge=5, le=1440)
     # How long a granted consent stays valid if no explicit expiry is given.
     CONSENT_VALIDITY_DAYS: int = Field(default=30, ge=1, le=365)
     # Base URL the employee's consent link points at (the frontend).
@@ -145,6 +156,10 @@ class Settings(BaseSettings):
     # Registration is expensive and abusable, so it gets a far tighter budget.
     RATE_LIMIT_REGISTER_PER_HOUR: int = Field(default=5, ge=1)
     RATE_LIMIT_AUTH_PER_MINUTE: int = Field(default=20, ge=1)
+    # Consent requests across all of one company's transfers. The per-transfer
+    # cap protects one employee; this stops a tenant spreading the same abuse
+    # across many transfers to reach many employees.
+    RATE_LIMIT_CONSENT_REQUEST_PER_HOUR: int = Field(default=20, ge=1, le=500)
     # Trust X-Forwarded-For only behind a proxy that overwrites it (Render does).
     TRUST_PROXY_HEADERS: bool = False
 
