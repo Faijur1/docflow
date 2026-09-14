@@ -12,7 +12,15 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, status
 
-from app.api.deps import CurrentCompany, get_audit_service, get_db_client, require_verified_company, RequireScope
+from app.api.deps import (
+    CurrentCompany,
+    RateLimitByCompany,
+    RequireScope,
+    get_audit_service,
+    get_db_client,
+    require_verified_company,
+)
+from app.core.config import settings
 from app.schemas.transfer import (
     CompanyDirectoryEntry,
     DocumentReceiptBatch,
@@ -36,6 +44,36 @@ from app.services.transfer_service import TransferService
 # The same applies to dependencies that authenticate, which hash with Argon2.
 
 router = APIRouter()
+
+# Every endpoint in this router is authenticated, so all four budgets are keyed
+# by the company rather than by IP. An API client chooses its own egress address;
+# the company id is the thing we actually know about the caller.
+#
+# Four buckets rather than one, because the endpoints differ in what abusing them
+# costs. The directory lookup is the only one that answers questions about
+# companies the caller has no relationship with, and it is the one that was
+# walkable end to end.
+limit_directory_lookup = RateLimitByCompany(
+    limit=settings.RATE_LIMIT_DIRECTORY_LOOKUP_PER_HOUR,
+    window_seconds=3600,
+    bucket="directory_lookup",
+)
+limit_transfer_create = RateLimitByCompany(
+    limit=settings.RATE_LIMIT_TRANSFER_CREATE_PER_HOUR,
+    window_seconds=3600,
+    bucket="transfer_create",
+)
+limit_transfer_write = RateLimitByCompany(
+    limit=settings.RATE_LIMIT_TRANSFER_WRITE_PER_HOUR,
+    window_seconds=3600,
+    bucket="transfer_write",
+)
+limit_transfer_read = RateLimitByCompany(
+    limit=settings.RATE_LIMIT_TRANSFER_READ_PER_HOUR,
+    window_seconds=3600,
+    bucket="transfer_read",
+)
+
 
 
 def get_transfer_service(
@@ -62,7 +100,7 @@ def _request_id(request: Request) -> str | None:
     "/companies/lookup",
     response_model=list[CompanyDirectoryEntry],
     summary="Find a verified company to transfer from",
-    dependencies=[Depends(require_verified_company)],
+    dependencies=[Depends(limit_directory_lookup), Depends(require_verified_company)],
 )
 def lookup_companies(
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
@@ -90,7 +128,7 @@ def lookup_companies(
     response_model=TransferPublic,
     status_code=status.HTTP_201_CREATED,
     summary="Create a transfer request",
-    dependencies=[Depends(require_verified_company)],
+    dependencies=[Depends(limit_transfer_create), Depends(require_verified_company)],
 )
 def create_transfer(
     payload: TransferCreateRequest,
@@ -120,7 +158,7 @@ def create_transfer(
     "",
     response_model=TransferListResponse,
     summary="List this company's transfers",
-    dependencies=[Depends(require_verified_company)],
+    dependencies=[Depends(limit_transfer_read), Depends(require_verified_company)],
 )
 def list_transfers(
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
@@ -148,7 +186,7 @@ def list_transfers(
     "/{transfer_id}",
     response_model=TransferPublic,
     summary="Get one transfer",
-    dependencies=[Depends(require_verified_company)],
+    dependencies=[Depends(limit_transfer_read), Depends(require_verified_company)],
 )
 def get_transfer(
     transfer_id: UUID,
@@ -169,7 +207,7 @@ def get_transfer(
     "/{transfer_id}/start",
     response_model=TransferStartResponse,
     summary="Begin releasing documents",
-    dependencies=[Depends(require_verified_company)],
+    dependencies=[Depends(limit_transfer_write), Depends(require_verified_company)],
 )
 def start_transfer(
     transfer_id: UUID,
@@ -198,7 +236,7 @@ def start_transfer(
     "/{transfer_id}/receipts",
     response_model=TransferPublic,
     summary="Report what was sent or received",
-    dependencies=[Depends(require_verified_company)],
+    dependencies=[Depends(limit_transfer_write), Depends(require_verified_company)],
 )
 def file_receipts(
     transfer_id: UUID,
@@ -230,7 +268,7 @@ def file_receipts(
     "/{transfer_id}/complete",
     response_model=TransferPublic,
     summary="Mark a transfer complete",
-    dependencies=[Depends(require_verified_company)],
+    dependencies=[Depends(limit_transfer_write), Depends(require_verified_company)],
 )
 def complete_transfer(
     transfer_id: UUID,
@@ -254,7 +292,7 @@ def complete_transfer(
     "/{transfer_id}/fail",
     response_model=TransferPublic,
     summary="Report a transfer failure",
-    dependencies=[Depends(require_verified_company)],
+    dependencies=[Depends(limit_transfer_write), Depends(require_verified_company)],
 )
 def fail_transfer(
     transfer_id: UUID,
@@ -281,7 +319,7 @@ def fail_transfer(
     "/{transfer_id}/cancel",
     response_model=TransferPublic,
     summary="Cancel a transfer",
-    dependencies=[Depends(require_verified_company)],
+    dependencies=[Depends(limit_transfer_write), Depends(require_verified_company)],
 )
 def cancel_transfer(
     transfer_id: UUID,

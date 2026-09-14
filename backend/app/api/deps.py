@@ -307,6 +307,13 @@ def RateLimitByCompany(limit: int, window_seconds: int, bucket: str):  # noqa: N
             )
             raise RateLimitExceeded(retry_after)
 
+    # Exposed so a test can exhaust one specific bucket and then assert that a
+    # given route consults it. The alternative is issuing a full budget of real
+    # requests per route, which is slow enough that the wiring ends up untested -
+    # and an unwired limiter is precisely the failure this codebase has had.
+    dependency.limiter = limiter
+    dependency.bucket = bucket
+
     return dependency
 
 

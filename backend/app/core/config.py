@@ -160,6 +160,26 @@ class Settings(BaseSettings):
     # cap protects one employee; this stops a tenant spreading the same abuse
     # across many transfers to reach many employees.
     RATE_LIMIT_CONSENT_REQUEST_PER_HOUR: int = Field(default=20, ge=1, le=500)
+
+    # --- Transfer endpoints, all keyed by the authenticated company ---
+    #
+    # The directory lookup gets the tightest budget of the four because it is
+    # the only one that answers questions about companies the caller has no
+    # relationship with. Prefix search returns up to twenty rows per call, so an
+    # unbounded budget makes the customer list walkable - which tells an attacker
+    # exactly who to register a lookalike against. A person creating a transfer
+    # searches once or twice; sixty an hour is generous for that and useless for
+    # enumeration.
+    RATE_LIMIT_DIRECTORY_LOOKUP_PER_HOUR: int = Field(default=60, ge=1, le=1000)
+    # Creating a transfer writes rows and can pull an employee reference into
+    # existence, so it is bounded more tightly than acting on transfers that
+    # already exist.
+    RATE_LIMIT_TRANSFER_CREATE_PER_HOUR: int = Field(default=60, ge=1, le=1000)
+    # Receipts are filed per document by both parties, so legitimate write
+    # volume here is genuinely higher than creation.
+    RATE_LIMIT_TRANSFER_WRITE_PER_HOUR: int = Field(default=240, ge=1, le=5000)
+    # Ordinary dashboard traffic: polling a list and opening detail views.
+    RATE_LIMIT_TRANSFER_READ_PER_HOUR: int = Field(default=600, ge=1, le=10000)
     # Trust X-Forwarded-For only behind a proxy that overwrites it (Render does).
     TRUST_PROXY_HEADERS: bool = False
 
