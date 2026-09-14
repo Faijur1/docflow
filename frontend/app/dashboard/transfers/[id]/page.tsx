@@ -39,7 +39,6 @@ import {
   Skeleton,
 } from "@/components/ui";
 import {
-  DOCUMENT_TYPES,
   StatusPill,
   counterparty,
   documentLabel,
@@ -60,6 +59,7 @@ import {
   requestConsent,
   startTransfer,
   type DocumentType,
+  type Session,
   type Transfer,
   type TransferStart,
 } from "@/lib/portal";
@@ -69,24 +69,34 @@ export default function TransferDetailPage() {
   const params = useParams<{ id: string }>();
   const transferId = params.id;
 
-  const [companyId, setCompanyId] = useState<string | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
   const [transfer, setTransfer] = useState<Transfer | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [grant, setGrant] = useState<TransferStart | null>(null);
 
+  // The session is re-read alongside the transfer, not just once on mount.
+  // Signing in as a different company in another tab replaces the cookie, and a
+  // page still holding the previous company's id derives the wrong role from
+  // it - which is how the releasing company ends up being shown the receiving
+  // company's screen.
   const refresh = useCallback(async () => {
-    setTransfer(await getTransfer(transferId));
+    const [current, who] = await Promise.all([
+      getTransfer(transferId),
+      currentSession(),
+    ]);
+    setTransfer(current);
+    setSession(who);
   }, [transferId]);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const session = await currentSession();
+        const who = await currentSession();
         const current = await getTransfer(transferId);
         if (cancelled) return;
-        setCompanyId(session.company_id);
+        setSession(who);
         setTransfer(current);
       } catch (caught) {
         if (cancelled) return;
@@ -125,7 +135,7 @@ export default function TransferDetailPage() {
     );
   }
 
-  if (!transfer || !companyId) {
+  if (!transfer || !session) {
     return (
       <Page>
         <Skeleton />
@@ -133,9 +143,37 @@ export default function TransferDetailPage() {
     );
   }
 
+  const companyId = session.company_id;
   const role = roleOf(transfer, companyId);
   const other = counterparty(transfer, companyId);
   const meaning = statusMeaning(transfer.status);
+
+  // Neither party. The API will not normally serve such a transfer at all, so
+  // reaching here means the page is working from a session that has since
+  // changed. Say so and reload, rather than rendering a role guessed from an
+  // id that matches nothing.
+  if (role === null) {
+    return (
+      <Page>
+        <div className="space-y-4">
+          <Notice tone="warning" title="This transfer belongs to another company">
+            You are signed in as {session.company_name}, which is not a party to
+            this transfer. If you signed in as a different company in another
+            tab, reload this page.
+          </Notice>
+          <div className="flex flex-wrap gap-3">
+            <Button onClick={() => window.location.reload()}>Reload</Button>
+            <Link
+              href="/dashboard"
+              className="inline-flex min-h-[44px] items-center text-[14px] font-medium text-accent underline underline-offset-4 hover:text-accent-hover"
+            >
+              Back to transfers
+            </Link>
+          </div>
+        </div>
+      </Page>
+    );
+  }
 
   return (
     <Page>
@@ -155,6 +193,16 @@ export default function TransferDetailPage() {
           </div>
           <p className="text-[15px] leading-relaxed text-ink-muted">
             {meaning.explains}
+          </p>
+          {/* Every sentence on this page is written in the second person, so
+              who "you" refers to has to be on the page. It is not obvious when
+              a person holds accounts at more than one company. */}
+          <p className="text-[13px] text-ink-faint">
+            Acting as {session.company_name} &mdash;{" "}
+            {role === "releasing"
+              ? "you hold these documents"
+              : "you requested these documents"}
+            .
           </p>
         </div>
 
@@ -223,7 +271,14 @@ export default function TransferDetailPage() {
         <ScopeCard transfer={transfer} />
 
         {transfer.documents.length > 0 && (
-          <ReceiptsCard transfer={transfer} role={role} />
+          <ReceiptsCard
+            transfer={transfer}
+            role={role}
+            onFiled={async () => {
+              setNotice("Receipt recorded.");
+              await refresh();
+            }}
+          />
         )}
 
         <HistoryCard transfer={transfer} />
@@ -256,7 +311,6 @@ function Actions({
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [filing, setFiling] = useState(false);
 
   const run = async (
     key: string,
@@ -288,12 +342,12 @@ function Actions({
   const canAskConsent = status === "requested" || status === "consent_pending";
   const canStart =
     role === "releasing" && status === "consented" && transfer.has_active_consent;
-  const canFileReceipts = status === "in_progress";
   const canComplete = role === "releasing" && status === "in_progress";
   const canCancel = ["requested", "consent_pending", "consented"].includes(status);
 
-  const anything =
-    canAskConsent || canStart || canFileReceipts || canComplete || canCancel || open;
+  // Receipts are filed from the Documents list, next to the document each one
+  // is about, rather than from here.
+  const anything = canAskConsent || canStart || canComplete || canCancel || open;
 
   if (!anything) return null;
 
@@ -353,16 +407,6 @@ function Actions({
             disabled={busy !== null}
           >
             Start the transfer
-          </Button>
-        )}
-
-        {canFileReceipts && !filing && (
-          <Button
-            variant="secondary"
-            onClick={() => setFiling(true)}
-            disabled={busy !== null}
-          >
-            Record a document receipt
           </Button>
         )}
 
@@ -434,17 +478,6 @@ function Actions({
         </div>
       )}
 
-      {filing && (
-        <ReceiptForm
-          transfer={transfer}
-          role={role}
-          onCancel={() => setFiling(false)}
-          onFiled={async () => {
-            setFiling(false);
-            await onDone("Receipt recorded.");
-          }}
-        />
-      )}
     </Card>
   );
 }
@@ -533,37 +566,38 @@ function GrantPanel({
 // Receipts
 // -----------------------------------------------------------------------------
 
+/**
+ * Filing one document's receipt, inline beneath the document it concerns.
+ *
+ * The document type is fixed by the row this was opened from rather than being
+ * chosen again from a dropdown. A receipt filed against the wrong document is a
+ * false entry in an audit trail, and re-asking a question the interface has
+ * already answered is how that mistake gets made.
+ */
 function ReceiptForm({
   transfer,
+  documentType,
   role,
   onCancel,
   onFiled,
 }: {
   transfer: Transfer;
+  documentType: DocumentType;
   role: Role;
   onCancel: () => void;
   onFiled: () => Promise<void>;
 }) {
-  const [documentType, setDocumentType] = useState<DocumentType | "">("");
   const [checksum, setChecksum] = useState("");
   const [size, setSize] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const typeId = useId();
   const checksumId = useId();
   const sizeId = useId();
 
-  // Only the consented scope can be receipted; the API refuses anything else
-  // outright, because a receipt outside the scope means something moved that
-  // should not have.
-  const allowed = transfer.consented_scope.length
-    ? transfer.consented_scope
-    : transfer.requested_documents;
-
   const checksumValid = /^[a-fA-F0-9]{64}$/.test(checksum.trim());
-  const sizeValid = Number(size) > 0;
-  const complete = documentType !== "" && checksumValid && sizeValid;
+  const sizeValid = Number(size) > 0 && Number.isFinite(Number(size));
+  const complete = checksumValid && sizeValid;
 
   const submit = async () => {
     if (!complete) return;
@@ -572,7 +606,7 @@ function ReceiptForm({
     try {
       await fileReceipts(transfer.id, [
         {
-          document_type: documentType as DocumentType,
+          document_type: documentType,
           checksum: checksum.trim().toLowerCase(),
           size_bytes: Number(size),
         },
@@ -589,41 +623,19 @@ function ReceiptForm({
   };
 
   return (
-    <div className="mt-5 border-t border-line pt-5">
-      <SectionTitle>
-        Record what you {role === "releasing" ? "sent" : "received"}
-      </SectionTitle>
+    <div className="mt-3 rounded-md border border-line bg-canvas p-4">
+      <p className="text-[15px] font-medium">
+        Record what you {role === "releasing" ? "sent" : "received"} &mdash;{" "}
+        {documentLabel(documentType)}
+      </p>
       <p className="mt-1 text-[14px] leading-relaxed text-ink-muted">
-        Send the SHA-256 checksum and size of the file &mdash;{" "}
+        The SHA-256 checksum and size of the file,{" "}
         <strong className="font-medium text-ink">never the file itself</strong>.
-        Both sides file their own half, and DocFlow compares them: matching
+        Both sides file their own half and DocFlow compares them: matching
         numbers prove the document arrived intact without us ever holding it.
       </p>
 
       <div className="mt-4 space-y-4">
-        <div>
-          <label htmlFor={typeId} className="block text-[15px] font-medium">
-            Document
-          </label>
-          <select
-            id={typeId}
-            value={documentType}
-            onChange={(event) =>
-              setDocumentType(event.target.value as DocumentType | "")
-            }
-            className="mt-2 w-full rounded-md border border-line bg-surface px-3.5 py-2.5 text-[15px]"
-          >
-            <option value="">Choose a document&hellip;</option>
-            {DOCUMENT_TYPES.filter((entry) => allowed.includes(entry.value)).map(
-              (entry) => (
-                <option key={entry.value} value={entry.value}>
-                  {entry.label}
-                </option>
-              ),
-            )}
-          </select>
-        </div>
-
         <div>
           <label htmlFor={checksumId} className="block text-[15px] font-medium">
             SHA-256 checksum
@@ -637,10 +649,11 @@ function ReceiptForm({
             value={checksum}
             onChange={(event) => setChecksum(event.target.value)}
             spellCheck={false}
+            autoComplete="off"
             aria-describedby={`${checksumId}-hint`}
             className="mt-2 w-full rounded-md border border-line bg-surface px-3.5 py-2.5 font-mono text-[14px]"
           />
-          {checksum.length > 0 && !checksumValid && (
+          {checksum.trim().length > 0 && !checksumValid && (
             <p className="mt-1 text-[13px] text-danger">
               That is not a SHA-256 checksum &mdash; it must be exactly 64
               hexadecimal characters.
@@ -683,7 +696,31 @@ function ReceiptForm({
   );
 }
 
-function ReceiptsCard({ transfer, role }: { transfer: Transfer; role: Role }) {
+/**
+ * The documents, each with the action that belongs to it.
+ *
+ * The receipt action lives here rather than in the actions card at the top of
+ * the page. It is an action about one document, so it belongs beside that
+ * document: looking for it next to the row is the correct instinct, and an
+ * earlier version of this screen put it elsewhere and was simply missed.
+ */
+function ReceiptsCard({
+  transfer,
+  role,
+  onFiled,
+}: {
+  transfer: Transfer;
+  role: Role;
+  onFiled: () => Promise<void>;
+}) {
+  const [filing, setFiling] = useState<DocumentType | null>(null);
+
+  // Matches the API, which accepts receipts while in progress and after
+  // completion. The second case is not an edge case: the releasing side can
+  // mark a transfer complete before the receiver has filed its half, and that
+  // late receipt is what makes the checksum comparison possible at all.
+  const receiptable = ["in_progress", "completed"].includes(transfer.status);
+
   return (
     <Card>
       <SectionTitle>Documents</SectionTitle>
@@ -692,41 +729,71 @@ function ReceiptsCard({ transfer, role }: { transfer: Transfer; role: Role }) {
       </p>
 
       <ul className="mt-4 divide-y divide-line">
-        {transfer.documents.map((document) => (
-          <li key={document.document_type} className="py-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[15px] font-medium">
-                {documentLabel(document.document_type)}
-              </span>
-              <ReceiptState status={document.status} />
-            </div>
+        {transfer.documents.map((document) => {
+          const mine =
+            role === "releasing"
+              ? document.sender_checksum
+              : document.receiver_checksum;
+          const isOpen = filing === document.document_type;
 
-            <dl className="mt-1 space-y-0.5 text-[13px] text-ink-muted">
-              <div>
-                Sent {formatDateTime(document.sent_at)}
-                {role === "releasing" && !document.sender_checksum && (
-                  <span className="text-ink-faint"> &mdash; not yet reported by you</span>
-                )}
+          return (
+            <li key={document.document_type} className="py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[15px] font-medium">
+                  {documentLabel(document.document_type)}
+                </span>
+                <ReceiptState status={document.status} />
               </div>
-              <div>
-                Received {formatDateTime(document.received_at)}
-                {role === "receiving" && !document.receiver_checksum && (
-                  <span className="text-ink-faint"> &mdash; not yet reported by you</span>
-                )}
-              </div>
-            </dl>
 
-            {document.status === "mismatched" && (
-              <div className="mt-2">
-                <Notice tone="error">
-                  The two sides reported different checksums. The file that
-                  arrived is not the file that was sent &mdash; do not use it,
-                  and ask for it to be sent again.
-                </Notice>
-              </div>
-            )}
-          </li>
-        ))}
+              <dl className="mt-1 space-y-0.5 text-[13px] text-ink-muted">
+                <div>Sent {formatDateTime(document.sent_at)}</div>
+                <div>Received {formatDateTime(document.received_at)}</div>
+              </dl>
+
+              {document.status === "mismatched" && (
+                <div className="mt-2">
+                  <Notice tone="error">
+                    The two sides reported different checksums. The file that
+                    arrived is not the file that was sent &mdash; do not use it,
+                    and ask for it to be sent again.
+                  </Notice>
+                </div>
+              )}
+
+              {receiptable && !mine && !isOpen && (
+                <div className="mt-3">
+                  <Button
+                    variant="secondary"
+                    onClick={() => setFiling(document.document_type)}
+                  >
+                    Record what you {role === "releasing" ? "sent" : "received"}
+                  </Button>
+                </div>
+              )}
+
+              {receiptable && mine && (
+                <p className="mt-2 text-[13px] text-ink-faint">
+                  {role === "releasing"
+                    ? "You have reported what you sent. Waiting for the receiving company to confirm what arrived."
+                    : "You have reported what you received."}
+                </p>
+              )}
+
+              {isOpen && (
+                <ReceiptForm
+                  transfer={transfer}
+                  documentType={document.document_type}
+                  role={role}
+                  onCancel={() => setFiling(null)}
+                  onFiled={async () => {
+                    setFiling(null);
+                    await onFiled();
+                  }}
+                />
+              )}
+            </li>
+          );
+        })}
       </ul>
     </Card>
   );

@@ -164,13 +164,27 @@ export type Role = "releasing" | "receiving";
  * either of them the other's controls would be an invitation to attempt
  * something the API will refuse.
  */
-export function roleOf(transfer: Transfer, companyId: string): Role {
-  return transfer.from_company_id === companyId ? "releasing" : "receiving";
+/**
+ * Returns null when the company is neither party.
+ *
+ * An earlier version tested from_company_id and treated everything else as
+ * "receiving". That is a confident wrong answer for any id that matches neither
+ * side - a stale session held by a tab left open across a sign-in, most
+ * obviously - and it surfaced as the releasing company being shown the
+ * receiving company's screen, told there was nothing for it to do while the
+ * API was waiting for it to act. Not knowing has to be representable, because
+ * the alternative is guessing and sounding certain.
+ */
+export function roleOf(transfer: Transfer, companyId: string): Role | null {
+  if (transfer.from_company_id === companyId) return "releasing";
+  if (transfer.to_company_id === companyId) return "receiving";
+  return null;
 }
 
 /** The other party's name, falling back to nothing readable rather than a UUID. */
 export function counterparty(transfer: Transfer, companyId: string): string {
   const role = roleOf(transfer, companyId);
+  if (role === null) return "another company";
   const name =
     role === "releasing" ? transfer.to_company_name : transfer.from_company_name;
   return name ?? "Another company";

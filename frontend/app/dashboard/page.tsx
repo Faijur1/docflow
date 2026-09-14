@@ -323,9 +323,16 @@ function TransferRow({
             {transfer.employee?.full_name ?? "Employee"}
           </p>
           <p className="mt-0.5 text-[14px] text-ink-muted">
-            {role === "releasing"
-              ? `You are releasing to ${other}`
-              : `You requested from ${other}`}
+            {/* role is null when this company is neither party, which means the
+                session changed under an open page. Describe the transfer
+                without claiming a side rather than picking one. */}
+            {role === null
+              ? `Between ${transfer.from_company_name ?? "one company"} and ${
+                  transfer.to_company_name ?? "another"
+                }`
+              : role === "releasing"
+                ? `You are releasing to ${other}`
+                : `You requested from ${other}`}
           </p>
         </div>
         <StatusPill status={transfer.status} />
