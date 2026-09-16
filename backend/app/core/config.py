@@ -84,6 +84,20 @@ class Settings(BaseSettings):
     # employee in consent notice v2.0.0 - so it is a promise with a sweep behind
     # it rather than a configurable intention.
     UPLOAD_FILE_RETENTION_DAYS: int = Field(default=7, ge=1, le=30)
+    # Largest document the platform will accept into custody, in bytes.
+    #
+    # Lower than the 100 MB the checksum columns permit, and deliberately so:
+    # those describe a file someone else is storing, this one streams through a
+    # small instance and rests in a free-tier bucket. A smaller ceiling is also
+    # what makes the simple architecture safe - the API can stream, hash and
+    # encrypt in one pass instead of handing the browser a direct-to-storage URL
+    # it could only fill with plaintext.
+    UPLOAD_MAX_BYTES: int = Field(default=26214400, ge=1048576, le=104857600)
+    # Base64 of 32 random bytes; wraps the per-file data keys. Generate with
+    # app.core.document_crypto.generate_master_key(). Absent means document
+    # custody is unavailable, and uploads fail with a message naming this
+    # setting rather than an error from inside a cipher.
+    DOCUMENT_ENCRYPTION_KEY: str | None = None
 
     # --- Transfers ---
     # Delivery grants are bearer capabilities for real documents, so they are

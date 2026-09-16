@@ -22,6 +22,12 @@ argon2-cffi==23.1.0
 # --- HTTP client (HR system connectors) ---
 httpx==0.28.1
 
+# --- Document custody ---
+# AES-256-GCM for document bytes the platform holds in transit. Previously
+# removed as unused - HS256 signing runs on stdlib hmac - and re-added here
+# because encrypting held documents is the first real use for it.
+cryptography==50.0.1
+
 # --- Utilities ---
 python-dateutil==2.9.0.post0
 structlog==24.4.0
