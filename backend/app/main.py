@@ -53,9 +53,17 @@ def create_app() -> FastAPI:
         allow_headers=["Authorization", "Content-Type", "X-Request-ID", CSRF_HEADER],
         max_age=600,
     )
-    if settings.is_production:
-        # Blocks Host-header spoofing; set to the real API domains before deploy.
-        app.add_middleware(TrustedHostMiddleware, allowed_hosts=["*.onrender.com"])
+    if settings.ALLOWED_HOSTS:
+        # Blocks Host-header spoofing. Driven by configuration rather than a
+        # literal: the previous value, "*.onrender.com", accepted every other
+        # Render customer's hostname, which is most of the point of Host
+        # validation given away. Production cannot start without this set
+        # (see Settings._validate_production_origins), and it is applied
+        # outside production too when configured, so the setting can be
+        # rehearsed in staging rather than first exercised on deploy day.
+        app.add_middleware(
+            TrustedHostMiddleware, allowed_hosts=settings.ALLOWED_HOSTS
+        )
     app.add_middleware(RequestIDMiddleware)
 
     register_exception_handlers(app)

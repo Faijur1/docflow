@@ -31,6 +31,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
+from app.core.config import settings
+
 # Applied to the API surface: this page may load nothing and be framed by nobody.
 _DEFAULT_CSP = "default-src 'none'; frame-ancestors 'none'"
 
@@ -60,6 +62,27 @@ _HEADERS = {
 }
 
 
+def _hsts_value() -> str | None:
+    """Strict-Transport-Security, in production only.
+
+    Deliberately absent outside production. HSTS is remembered by the browser
+    per host, and a policy received for localhost pins localhost to HTTPS for
+    the full max-age - across every project on that machine, and awkward to
+    clear. The one place it would be least useful is the one place it does the
+    most damage.
+
+    'preload' is not sent. It submits the domain to a list compiled into browser
+    binaries, covers every subdomain, and is slow to reverse; that belongs to a
+    deliberate decision, not to a default.
+    """
+    if not settings.is_production or settings.HSTS_MAX_AGE_SECONDS <= 0:
+        return None
+    value = f"max-age={settings.HSTS_MAX_AGE_SECONDS}"
+    if settings.HSTS_INCLUDE_SUBDOMAINS:
+        value += "; includeSubDomains"
+    return value
+
+
 def _is_docs_path(path: str) -> bool:
     return any(path == prefix or path.startswith(prefix + "/") for prefix in _DOCS_PREFIXES)
 
@@ -70,6 +93,12 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
         for header, value in _HEADERS.items():
             response.headers.setdefault(header, value)
+
+        # Computed per response rather than at import so a test (or a process
+        # that reloads settings) sees the current environment.
+        hsts = _hsts_value()
+        if hsts:
+            response.headers.setdefault("Strict-Transport-Security", hsts)
 
         docs = _is_docs_path(request.url.path)
         response.headers.setdefault(

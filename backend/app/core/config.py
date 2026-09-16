@@ -147,6 +147,24 @@ class Settings(BaseSettings):
     SUPABASE_SERVICE_ROLE_KEY: str
     DATABASE_URL: str | None = None
 
+    # --- Transport and host security ---
+    #
+    # Hosts this API will answer to. TrustedHostMiddleware rejects anything else,
+    # which is what stops a Host header being forged to poison absolute URLs or
+    # slip past routing rules. Deliberately empty by default: there is no safe
+    # guess, and the previous value - "*.onrender.com" - accepted every other
+    # Render customer's hostname, which validates approximately nothing.
+    # Production refuses to start until this is set (see the validator below).
+    ALLOWED_HOSTS: Annotated[list[str], NoDecode] = []
+    # HSTS lifetime. Sent only in production: a browser that receives HSTS for
+    # localhost pins localhost to HTTPS for this long, which breaks local
+    # development for every project on that machine and is tedious to undo.
+    HSTS_MAX_AGE_SECONDS: int = Field(default=31536000, ge=0, le=63072000)
+    # 'preload' is intentionally NOT sent. It submits the domain to a list baked
+    # into browser binaries, applies to every subdomain, and is slow and painful
+    # to reverse - a deliberate decision rather than a default.
+    HSTS_INCLUDE_SUBDOMAINS: bool = True
+
     # --- CORS ---
     # NoDecode: parsed by the validator below, not as JSON by pydantic-settings.
     BACKEND_CORS_ORIGINS: Annotated[list[str], NoDecode] = ["http://localhost:3000"]
@@ -183,7 +201,7 @@ class Settings(BaseSettings):
     # Trust X-Forwarded-For only behind a proxy that overwrites it (Render does).
     TRUST_PROXY_HEADERS: bool = False
 
-    @field_validator("BACKEND_CORS_ORIGINS", mode="before")
+    @field_validator("BACKEND_CORS_ORIGINS", "ALLOWED_HOSTS", mode="before")
     @classmethod
     def _split_origins(cls, value: object) -> object:
         """Accept a comma-separated string from the environment."""
@@ -211,6 +229,61 @@ class Settings(BaseSettings):
             # A session cookie without Secure can be sent over plain HTTP, which
             # is how session hijacking happens.
             raise ValueError("COOKIE_SECURE must be true in production.")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_production_origins(self) -> "Settings":
+        """Refuse to start in production with development-shaped settings.
+
+        BACKEND_CORS_ORIGINS defaults to http://localhost:3000 and ALLOWED_HOSTS
+        defaults to empty, because both are correct for a developer and neither
+        can be guessed for a deployment. Left unchanged in production the first
+        would allow a loopback origin to make credentialed requests while the
+        real portal is refused, and the second would leave the Host header
+        unvalidated. Both are silent: the service starts and looks healthy.
+
+        A boot-time error is the only version of this that gets noticed.
+        """
+        if self.ENVIRONMENT != "production":
+            return self
+
+        if not self.ALLOWED_HOSTS:
+            raise ValueError(
+                "ALLOWED_HOSTS must list this API's real hostnames in production "
+                "(e.g. 'docflow-api.onrender.com'). A wildcard across a shared "
+                "platform domain accepts every other tenant's hostname."
+            )
+
+        for host in self.ALLOWED_HOSTS:
+            if host == "*":
+                raise ValueError(
+                    "ALLOWED_HOSTS cannot be '*' in production; that disables "
+                    "Host validation entirely."
+                )
+
+        if not self.BACKEND_CORS_ORIGINS:
+            raise ValueError(
+                "BACKEND_CORS_ORIGINS must name the portal's origin in production."
+            )
+
+        for origin in self.BACKEND_CORS_ORIGINS:
+            if origin == "*":
+                # Browsers already refuse a wildcard alongside credentials, so
+                # this would not even work - it would just fail confusingly.
+                raise ValueError(
+                    "BACKEND_CORS_ORIGINS cannot be '*' with credentialed requests."
+                )
+            if not origin.startswith("https://"):
+                raise ValueError(
+                    f"BACKEND_CORS_ORIGINS must be https:// in production: {origin!r}"
+                )
+            host = origin.removeprefix("https://").split("/")[0].split(":")[0]
+            if host in {"localhost", "127.0.0.1", "::1", "[::1]"}:
+                raise ValueError(
+                    f"BACKEND_CORS_ORIGINS names a loopback origin in production: "
+                    f"{origin!r}"
+                )
+
         return self
 
     @property
