@@ -151,6 +151,10 @@ function NewTransferForm() {
   const [endDate, setEndDate] = useState("");
   const [documents, setDocuments] = useState<DocumentType[]>([]);
   const [endpoint, setEndpoint] = useState("");
+  // Collecting is the default because it is the case that needs no
+  // integration, and the companies this form exists for are the ones
+  // without one.
+  const [delivery, setDelivery] = useState<"collect" | "endpoint">("collect");
 
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -178,7 +182,7 @@ function NewTransferForm() {
     fullName.trim().length > 0 &&
     email.trim().length > 0 &&
     documents.length > 0 &&
-    endpoint.trim().startsWith("https://");
+    (delivery === "collect" || endpoint.trim().startsWith("https://"));
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -198,7 +202,9 @@ function NewTransferForm() {
           ...(endDate ? { employment_end: endDate } : {}),
         },
         requested_documents: documents,
-        delivery_endpoint: endpoint.trim(),
+        ...(delivery === "endpoint"
+          ? { delivery_endpoint: endpoint.trim() }
+          : {}),
       });
       router.push(`/dashboard/transfers/${transfer.id}`);
     } catch (caught) {
@@ -333,27 +339,70 @@ function NewTransferForm() {
           </Card>
 
           <Card>
-            <SectionTitle>Where the documents should be delivered</SectionTitle>
+            <SectionTitle>How will you receive these documents?</SectionTitle>
             <p className="mt-1 text-[14px] leading-relaxed text-ink-muted">
-              DocFlow never holds the documents. The former employer sends them
-              directly to your own system, so this is an HTTPS endpoint that{" "}
-              <strong className="font-medium text-ink">you</strong> operate and
-              that accepts document uploads. Your IT team will know it. It must
-              be reachable from the public internet; internal addresses are
-              rejected.
+              Most companies collect them here. Choose the second option only if
+              you already run a system that accepts document delivery.
             </p>
-            <div className="mt-4">
-              <Field
-                id={endpointId}
-                label="Delivery endpoint"
-                value={endpoint}
-                onChange={setEndpoint}
-                placeholder="https://hr.yourcompany.com/docflow/intake"
-                hint="Must begin with https://."
-                autoComplete="off"
-                required
-              />
-            </div>
+
+            <fieldset className="mt-4">
+              <legend className="sr-only">Delivery method</legend>
+              <div className="space-y-1">
+                <label className="flex cursor-pointer items-start gap-3 rounded-md p-2.5 hover:bg-canvas">
+                  <input
+                    type="radio"
+                    name="delivery"
+                    checked={delivery === "collect"}
+                    onChange={() => setDelivery("collect")}
+                    className="mt-1 h-4 w-4 shrink-0 accent-accent"
+                  />
+                  <span>
+                    <span className="block text-[15px] font-medium">
+                      Collect them from DocFlow
+                    </span>
+                    <span className="block text-[14px] text-ink-muted">
+                      The former employer sends the approved documents to
+                      DocFlow, and you download them here. They are encrypted
+                      while we hold them and deleted once you have them.
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex cursor-pointer items-start gap-3 rounded-md p-2.5 hover:bg-canvas">
+                  <input
+                    type="radio"
+                    name="delivery"
+                    checked={delivery === "endpoint"}
+                    onChange={() => setDelivery("endpoint")}
+                    className="mt-1 h-4 w-4 shrink-0 accent-accent"
+                  />
+                  <span>
+                    <span className="block text-[15px] font-medium">
+                      Deliver to our own system
+                    </span>
+                    <span className="block text-[14px] text-ink-muted">
+                      The former employer sends them straight to an endpoint you
+                      operate. Nothing passes through DocFlow.
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            {delivery === "endpoint" && (
+              <div className="mt-4 border-t border-line pt-4">
+                <Field
+                  id={endpointId}
+                  label="Delivery endpoint"
+                  value={endpoint}
+                  onChange={setEndpoint}
+                  placeholder="https://hr.yourcompany.com/docflow/intake"
+                  hint="An HTTPS address you operate that accepts document uploads. It must be reachable from the public internet; internal addresses are rejected."
+                  autoComplete="off"
+                  required
+                />
+              </div>
+            )}
           </Card>
 
           {error && (
@@ -377,8 +426,9 @@ function NewTransferForm() {
           {!complete && (
             <p className="text-[13px] text-ink-faint">
               Choose the former employer, enter the employee&rsquo;s name and
-              email, select at least one document, and give an https:// delivery
-              endpoint.
+              email, and select at least one document.
+              {delivery === "endpoint" &&
+                " Your delivery endpoint must begin with https://."}
             </p>
           )}
         </form>

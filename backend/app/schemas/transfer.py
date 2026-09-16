@@ -78,9 +78,15 @@ class TransferCreateRequest(BaseModel):
     requested_documents: Annotated[
         list[DocumentType], Field(min_length=1, max_length=20)
     ]
-    # Where the former employer should deliver. Validated for SSRF safety
-    # before it is ever handed to a connector.
-    delivery_endpoint: Annotated[str, Field(max_length=2000)]
+    # Where the former employer should deliver, if this company runs a system
+    # that can receive. Validated for SSRF safety before it is ever handed to a
+    # connector.
+    #
+    # Optional, because requiring it made the platform unusable by exactly the
+    # companies it is meant to serve: a receiving company with no integration
+    # could not create a request at all, and so could never reach the browser
+    # collection path. Absent means "we will collect the documents ourselves".
+    delivery_endpoint: Annotated[str | None, Field(default=None, max_length=2000)]
     idempotency_key: Annotated[str | None, Field(default=None, min_length=8, max_length=128)]
 
     @field_validator("requested_documents")
@@ -90,9 +96,13 @@ class TransferCreateRequest(BaseModel):
 
     @field_validator("delivery_endpoint")
     @classmethod
-    def _must_be_https(cls, value: str) -> str:
+    def _must_be_https(cls, value: str | None) -> str | None:
         # Full SSRF validation happens in the service (it needs DNS); this is
         # the cheap structural check that rejects obvious nonsense early.
+        # Absence is a choice, not a malformed value: a company with no system
+        # to deliver into collects its documents from the portal instead.
+        if value is None:
+            return None
         if not value.startswith("https://"):
             raise ValueError("Delivery endpoint must be an https:// URL")
         return value
@@ -160,17 +170,28 @@ class TransferListResponse(BaseModel):
 class TransferStartResponse(BaseModel):
     """Returned to the former employer when a transfer begins.
 
-    The delivery grant is included ONLY here, and only to the company that must
-    present it. It is never returned in a list, a detail view, or an audit
-    record.
+    Two shapes, told apart by `fulfilment` rather than by which fields happen to
+    be null - a caller should branch on a stated fact, not infer one:
+
+      'webhook' - the receiving company runs a system that can accept delivery.
+                  A grant is minted and carried here, once. It is never returned
+                  in a list, a detail view, or an audit record, and only to the
+                  company that must present it.
+
+      'upload'  - the receiving company has no endpoint, so there is nowhere for
+                  a grant to authorise delivery TO. None is minted; the
+                  releasing company hands the documents to the platform instead.
+                  A grant issued in this case would be a capability pointing at
+                  nothing, which is worse than no capability at all.
     """
 
     transfer_id: UUID
     status: str
+    fulfilment: Literal["webhook", "upload"]
     authorised_documents: list[DocumentType]
-    delivery_endpoint: str
-    delivery_grant: str
-    grant_expires_at: datetime
+    delivery_endpoint: str | None = None
+    delivery_grant: str | None = None
+    grant_expires_at: datetime | None = None
 
 
 class DocumentReceiptInput(BaseModel):

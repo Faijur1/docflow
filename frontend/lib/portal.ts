@@ -343,10 +343,22 @@ export interface DirectoryCompany {
 export interface TransferStart {
   transfer_id: string;
   status: TransferStatus;
+  /**
+   * Which route this transfer takes, stated rather than inferred.
+   *
+   * "webhook" - the receiving company runs something that accepts delivery, and
+   *             a grant is carried here once.
+   * "upload"  - it does not, so there is nowhere for a grant to authorise
+   *             delivery to and none is minted. The releasing company hands the
+   *             documents to the platform instead.
+   *
+   * Branch on this, never on whether delivery_grant happens to be null.
+   */
+  fulfilment: "webhook" | "upload";
   authorised_documents: DocumentType[];
-  delivery_endpoint: string;
-  delivery_grant: string;
-  grant_expires_at: string;
+  delivery_endpoint: string | null;
+  delivery_grant: string | null;
+  grant_expires_at: string | null;
 }
 
 export interface ConsentRequestCreated {
@@ -396,7 +408,9 @@ export function createTransfer(input: {
     employment_end?: string;
   };
   requested_documents: DocumentType[];
-  delivery_endpoint: string;
+  // Omitted when this company has no system to deliver into: it will collect
+  // the documents from the portal instead.
+  delivery_endpoint?: string;
   idempotency_key?: string;
 }): Promise<Transfer> {
   return call<Transfer>("/api/v1/transfers", {

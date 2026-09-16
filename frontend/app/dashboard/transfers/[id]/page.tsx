@@ -212,7 +212,17 @@ export default function TransferDetailPage() {
           </Notice>
         )}
 
-        {grant && <GrantPanel grant={grant} onDismiss={() => setGrant(null)} />}
+        {grant?.fulfilment === "webhook" && grant.delivery_grant && (
+          <GrantPanel grant={grant} onDismiss={() => setGrant(null)} />
+        )}
+        {grant?.fulfilment === "upload" && (
+          <Notice tone="info" title="Ready for the documents">
+            {transfer.to_company_name ?? "The receiving company"} has no system
+            to deliver into, so they will collect the documents here. No delivery
+            grant is issued for this route &mdash; there would be nowhere for it
+            to authorise delivery to.
+          </Notice>
+        )}
 
         <Actions
           transfer={transfer}
@@ -494,10 +504,14 @@ function GrantPanel({
   onDismiss: () => void;
 }) {
   const [copied, setCopied] = useState(false);
+  // Narrowed by the caller: this panel is only rendered for a webhook start,
+  // which is the only route that mints one.
+  const token = grant.delivery_grant ?? "";
+  const endpoint = grant.delivery_endpoint ?? "";
 
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(grant.delivery_grant);
+      await navigator.clipboard.writeText(token);
       setCopied(true);
     } catch {
       // Clipboard access can be refused; the value is selectable on screen, so
@@ -523,7 +537,7 @@ function GrantPanel({
           label="Deliver to"
           value={
             <code className="break-all font-mono text-[13px]">
-              {grant.delivery_endpoint}
+              {endpoint}
             </code>
           }
         />
@@ -543,7 +557,7 @@ function GrantPanel({
         </label>
         <textarea
           readOnly
-          value={grant.delivery_grant}
+          value={token}
           rows={3}
           onFocus={(event) => event.currentTarget.select()}
           className="mt-2 w-full rounded-md border border-line bg-canvas px-3.5 py-2.5 font-mono text-[13px]"

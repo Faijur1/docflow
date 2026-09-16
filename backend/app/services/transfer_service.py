@@ -238,7 +238,11 @@ class TransferService:
         # Validate the delivery endpoint now, at creation, rather than at start.
         # Failing here gives the caller a clear error while they are still in
         # the request; failing at start would strand a consented transfer.
-        self._validate_delivery_endpoint(payload.delivery_endpoint)
+        #
+        # An absent endpoint is a supported choice, not a missing field: the
+        # receiving company will collect the documents from the portal instead.
+        if payload.delivery_endpoint is not None:
+            self._validate_delivery_endpoint(payload.delivery_endpoint)
 
         employee = self.find_or_create_employee_ref(
             source_company_id=payload.from_company_id, employee=payload.employee
@@ -506,19 +510,27 @@ class TransferService:
                 "The employee's consent does not cover any requested document."
             )
 
+        # Two fulfilment routes, decided by whether the receiving company runs
+        # anything that can accept a delivery.
+        #
+        # With an endpoint, this mints a delivery grant: a capability the
+        # releasing company presents when pushing files there. Without one there
+        # is nowhere for a grant to authorise delivery TO, so none is minted -
+        # an unusable capability for real documents is worse than no capability,
+        # because it looks like authority and cannot be exercised. The releasing
+        # company hands the documents to the platform instead.
         delivery_endpoint = (transfer.get("metadata") or {}).get("delivery_endpoint")
-        if not delivery_endpoint:
-            raise InvalidDeliveryEndpointError(
-                "This transfer has no delivery endpoint recorded."
-            )
-        self._validate_delivery_endpoint(delivery_endpoint)
+        token: str | None = None
+        grant = None
 
-        token, grant = issue_grant(
-            transfer_id=transfer_id,
-            from_company_id=UUID(transfer["from_company_id"]),
-            to_company_id=UUID(transfer["to_company_id"]),
-            document_types=authorised,
-        )
+        if delivery_endpoint:
+            self._validate_delivery_endpoint(delivery_endpoint)
+            token, grant = issue_grant(
+                transfer_id=transfer_id,
+                from_company_id=UUID(transfer["from_company_id"]),
+                to_company_id=UUID(transfer["to_company_id"]),
+                document_types=authorised,
+            )
 
         # Create the pending receipts before handing out the grant, so a
         # delivery report always has a row to land on.
@@ -531,6 +543,73 @@ class TransferService:
         to_company = self._get_company(UUID(transfer["to_company_id"]))
         from_company = self._get_company(UUID(transfer["from_company_id"]))
 
+        if delivery_endpoint:
+            self._instruct_release(
+                transfer_id=transfer_id,
+                company_id=company_id,
+                transfer=transfer,
+                from_company=from_company,
+                to_company=to_company,
+                authorised=authorised,
+                delivery_endpoint=delivery_endpoint,
+                token=token,
+                grant=grant,
+                actor_id=actor_id,
+                request_id=request_id,
+            )
+
+        self._audit.record(
+            actor_type="api_client",
+            actor_id=actor_id,
+            action="transfer.started",
+            entity_type="transfer",
+            entity_id=str(transfer_id),
+            company_id=company_id,
+            transfer_id=transfer_id,
+            request_id=request_id,
+            metadata={
+                "authorised_documents": authorised,
+                "fulfilment": "webhook" if delivery_endpoint else "upload",
+                "grant_expires_at": grant.expires_at.isoformat() if grant else None,
+            },
+        )
+
+        logger.info(
+            "Transfer %s started (%s) with %s documents",
+            transfer_id,
+            "webhook" if delivery_endpoint else "upload",
+            len(authorised),
+        )
+        return {
+            "transfer_id": transfer_id,
+            "status": "in_progress",
+            "fulfilment": "webhook" if delivery_endpoint else "upload",
+            "authorised_documents": authorised,
+            "delivery_endpoint": delivery_endpoint,
+            "delivery_grant": token,
+            "grant_expires_at": grant.expires_at if grant else None,
+        }
+
+    def _instruct_release(
+        self,
+        *,
+        transfer_id,
+        company_id,
+        transfer,
+        from_company,
+        to_company,
+        authorised,
+        delivery_endpoint,
+        token,
+        grant,
+        actor_id,
+        request_id,
+    ) -> None:
+        """Tell the releasing company's own system to push the files.
+
+        Only reachable on the webhook route. Extracted so the upload route does
+        not have to read past it to see what it does instead.
+        """
         instruction = ReleaseInstruction(
             transfer_id=transfer_id,
             from_company_id=UUID(transfer["from_company_id"]),
@@ -561,33 +640,6 @@ class TransferService:
                     request_id=request_id,
                 )
                 raise exc
-
-        self._audit.record(
-            actor_type="api_client",
-            actor_id=actor_id,
-            action="transfer.started",
-            entity_type="transfer",
-            entity_id=str(transfer_id),
-            company_id=company_id,
-            transfer_id=transfer_id,
-            request_id=request_id,
-            # The grant is a bearer capability for real documents; only its
-            # expiry and scope are auditable, never the token itself.
-            metadata={
-                "authorised_documents": authorised,
-                "grant_expires_at": grant.expires_at.isoformat(),
-            },
-        )
-
-        logger.info("Transfer %s started with %s documents", transfer_id, len(authorised))
-        return {
-            "transfer_id": transfer_id,
-            "status": "in_progress",
-            "authorised_documents": authorised,
-            "delivery_endpoint": delivery_endpoint,
-            "delivery_grant": token,
-            "grant_expires_at": grant.expires_at,
-        }
 
     def record_receipts(
         self,

@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from pydantic import ValidationError
 
 from tests.schema_rules import enforce as enforce_checks
 
@@ -507,6 +508,144 @@ def test_cannot_transfer_to_self(service: TransferService) -> None:
         service.create_transfer(
             payload=_payload(from_company_id=uuid.UUID(NEW_CO)),
             requesting_company_id=uuid.UUID(NEW_CO),
+        )
+
+
+# =============================================================================
+# Fulfilment route: webhook, or collection from the portal
+# =============================================================================
+# delivery_endpoint used to be mandatory, which meant a receiving company with
+# no system of its own could not create a request at all - and so could never
+# reach the collection path that exists for exactly that company.
+
+
+def test_a_transfer_can_be_created_without_a_delivery_endpoint(
+    service: TransferService,
+) -> None:
+    created = _create(service, delivery_endpoint=None)
+    assert created["id"]
+    assert (created.get("metadata") or {}).get("delivery_endpoint") is None
+
+
+def test_a_malformed_endpoint_is_still_refused(service: TransferService) -> None:
+    """Optional means absent is allowed, not that anything goes."""
+    with pytest.raises(ValidationError):
+        _payload(delivery_endpoint="http://insecure.example/intake")
+
+
+def test_starting_without_an_endpoint_mints_no_grant(
+    service: TransferService, db: StubClient
+) -> None:
+    """There is nowhere for a grant to authorise delivery TO.
+
+    A capability for real employment documents that cannot be exercised is
+    worse than no capability: it reads as authority and does nothing.
+    """
+    transfer = _create(service, delivery_endpoint=None)
+    _to_consented(db, transfer["id"])
+
+    result = service.start_transfer(
+        transfer_id=uuid.UUID(transfer["id"]),
+        company_id=uuid.UUID(OLD_CO),
+        actor_id=ACTOR,
+    )
+
+    assert result["fulfilment"] == "upload"
+    assert result["delivery_grant"] is None
+    assert result["grant_expires_at"] is None
+    assert result["delivery_endpoint"] is None
+    assert result["status"] == "in_progress"
+
+
+def test_starting_with_an_endpoint_still_mints_a_grant(
+    service: TransferService, db: StubClient
+) -> None:
+    """The existing route is untouched."""
+    transfer = _create(service)
+    _to_consented(db, transfer["id"])
+
+    result = service.start_transfer(
+        transfer_id=uuid.UUID(transfer["id"]),
+        company_id=uuid.UUID(OLD_CO),
+        actor_id=ACTOR,
+    )
+
+    assert result["fulfilment"] == "webhook"
+    assert result["delivery_grant"]
+    assert result["grant_expires_at"] is not None
+    assert result["delivery_endpoint"] == ENDPOINT
+    decoded = verify_grant(result["delivery_grant"])
+    assert decoded.document_types == ("experience_letter", "form_16")
+
+
+def test_the_upload_route_still_creates_the_document_slots(
+    service: TransferService, db: StubClient
+) -> None:
+    """Those rows are what the upload screen offers, one per consented document."""
+    transfer = _create(service, delivery_endpoint=None)
+    _to_consented(db, transfer["id"], scope=["experience_letter"])
+
+    service.start_transfer(
+        transfer_id=uuid.UUID(transfer["id"]),
+        company_id=uuid.UUID(OLD_CO),
+        actor_id=ACTOR,
+    )
+
+    rows = [
+        d for d in db.store["transfer_documents"] if d["transfer_id"] == transfer["id"]
+    ]
+    assert [d["document_type"] for d in rows] == ["experience_letter"], (
+        "slots must match the consented scope, not the requested documents"
+    )
+
+
+def test_the_upload_route_does_not_call_the_connector(
+    service: TransferService, db: StubClient, connector: NullConnector
+) -> None:
+    """There is no endpoint to instruct a push to."""
+    db.store["companies"][0]["hr_system_webhook_url"] = "https://hr.old.example/hook"
+    transfer = _create(service, delivery_endpoint=None)
+    _to_consented(db, transfer["id"])
+
+    service.start_transfer(
+        transfer_id=uuid.UUID(transfer["id"]),
+        company_id=uuid.UUID(OLD_CO),
+        actor_id=ACTOR,
+    )
+
+    assert connector.instructions == [], (
+        "the releasing company's system was told to deliver, with no destination"
+    )
+
+
+def test_the_consent_gate_still_applies_without_an_endpoint(
+    service: TransferService, db: StubClient
+) -> None:
+    """Removing the endpoint requirement must not remove the consent one."""
+    transfer = _create(service, delivery_endpoint=None)
+    for t in db.store["transfers"]:
+        if t["id"] == transfer["id"]:
+            t["status"] = "consented"
+
+    with pytest.raises(ConsentRequiredError):
+        service.start_transfer(
+            transfer_id=uuid.UUID(transfer["id"]),
+            company_id=uuid.UUID(OLD_CO),
+            actor_id=ACTOR,
+        )
+
+
+def test_only_the_releasing_company_may_start_the_upload_route(
+    service: TransferService, db: StubClient
+) -> None:
+    transfer = _create(service, delivery_endpoint=None)
+    _to_consented(db, transfer["id"])
+
+    with pytest.raises(NotATransferPartyError):
+        service.start_transfer(
+            transfer_id=uuid.UUID(transfer["id"]),
+            company_id=uuid.UUID(NEW_CO),
+            actor_id=ACTOR,
         )
 
 
