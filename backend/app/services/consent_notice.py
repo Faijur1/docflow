@@ -43,6 +43,10 @@ class NoticeContext:
     to_company: str
     document_types: tuple[str, ...]
     validity_days: int
+    # Only v2.0.0 and later state this. Defaulted so that adding it cannot
+    # change what v1.0.0 renders - the stored text of every existing consent
+    # must keep matching its template exactly.
+    file_retention_days: int = 7
 
 
 def _document_list(document_types: tuple[str, ...]) -> str:
@@ -100,13 +104,122 @@ transfer of the documents you have selected.
 """
 
 
+def _render_v2_0_0(ctx: NoticeContext) -> str:
+    """As v1.0.0, with one section changed: what the platform may hold.
+
+    v1.0.0 states "We do not store the contents of your documents". That stopped
+    being true the moment the platform gained a browser upload path, and the
+    sentence is snapshotted into every consent granted under it - so it cannot be
+    corrected in place, only superseded.
+
+    Two wordings here are deliberate and should not be softened:
+
+    "may pass through" rather than "will". The releasing company chooses between
+    its own integration and the upload path AFTER consent is given, so at the
+    moment the employee reads this, nobody knows which route their documents will
+    take. Stating it as fact would be a guess presented as a commitment.
+
+    "technically able to read it". End-to-end encryption is not achievable in
+    this design - the receiving company holds no key - so any claim that the
+    platform cannot read a document in transit would be false. DPDP s.5 asks for
+    a notice that is clear and plain; an inaccuracy that happens to be reassuring
+    fails that worse than an accurate sentence nobody enjoys writing.
+    """
+    return f"""CONSENT FOR TRANSFER OF EMPLOYMENT DOCUMENTS
+
+You, {ctx.employee_name}, are being asked to allow the transfer of the
+employment documents listed below from your former employer to your new
+employer.
+
+FROM (former employer): {ctx.from_company}
+TO (new employer):      {ctx.to_company}
+
+DOCUMENTS TO BE TRANSFERRED:
+{_document_list(ctx.document_types)}
+
+PURPOSE
+These documents will be shared solely to allow {ctx.to_company} to verify your
+previous employment and complete your onboarding. They will not be used for any
+other purpose.
+
+WHAT THIS PLATFORM DOES AND DOES NOT KEEP
+DocFlow acts as a secure bridge between the two employers. We keep a record of
+this consent, the details of the transfer, and an audit log, so that both you
+and the employers have proof of what was shared and when.
+
+Depending on how {ctx.from_company} chooses to send them, your documents may
+pass through DocFlow on the way to {ctx.to_company}. Where they do:
+
+  - They are encrypted while we hold them.
+  - They are deleted as soon as {ctx.to_company} has received them.
+  - If the transfer is not completed, they are deleted in any case within
+    {ctx.file_retention_days} days.
+  - They are never used for any other purpose, and are never made available to
+    anyone other than {ctx.to_company}.
+
+While a document is passing through, our systems are technically able to read
+it, because we have to hand it on. We do not do so, except where the law
+requires it of us.
+
+YOUR CHOICES
+  - You may allow only some of the documents listed above, and refuse others.
+  - You may refuse this request entirely. If you refuse, no documents are
+    transferred and no further action is taken.
+  - You may withdraw this consent at any time, without giving a reason. It is
+    as easy to withdraw as it is to give. Withdrawing stops any transfer that
+    has not already completed, and deletes any documents we are holding for it.
+    It cannot recall documents already delivered.
+
+VALIDITY
+This consent is valid for {ctx.validity_days} days unless you withdraw it
+sooner, or it is used to complete the transfer before then.
+
+YOUR RIGHTS
+Under the Digital Personal Data Protection Act, 2023, you have the right to
+access information about your personal data, to seek correction or erasure of
+it, to nominate another person to exercise your rights, and to raise a
+grievance. To exercise any of these rights, or to complain, contact our Data
+Protection Officer using the details on our website. If your grievance is not
+resolved, you may complain to the Data Protection Board of India.
+
+By confirming below with the one-time password sent to you, you consent to the
+transfer of the documents you have selected.
+"""
+
+
 # Registry of every notice version ever published. Entries are append-only.
 _RENDERERS = {
     "v1.0.0": _render_v1_0_0,
+    "v2.0.0": _render_v2_0_0,
 }
 
-CURRENT_NOTICE_VERSION = "v1.0.0"
+CURRENT_NOTICE_VERSION = "v2.0.0"
 DEFAULT_LANGUAGE = "en"
+
+
+# Notice versions whose text discloses that the platform may briefly hold the
+# document bytes themselves.
+#
+# An explicit set, not a comparison against a minimum version. Version strings
+# sort lexically, so "v10.0.0" < "v2.0.0" is true and a comparison would one day
+# start silently refusing a NEWER notice than the one it was written for. This
+# mirrors _RENDERERS: append-only, and unknown means no.
+_PASS_THROUGH_VERSIONS = frozenset({"v2.0.0"})
+
+
+def permits_platform_custody(version: str | None) -> bool:
+    """May the platform hold document bytes for a consent granted under `version`?
+
+    The question is not what the platform is capable of - it is what the employee
+    was told. v1.0.0 says "We do not store the contents of your documents", and
+    that sentence is snapshotted into consents.consent_text and sealed into the
+    hash chain. A transfer consented under it can only ever be fulfilled by the
+    releasing company sending files directly; routing those bytes through here
+    would contradict the text the employee actually agreed to.
+
+    Fails closed. An unrecognised or missing version is not consent to anything.
+    """
+    return version in _PASS_THROUGH_VERSIONS
 
 
 def render_notice(ctx: NoticeContext, version: str = CURRENT_NOTICE_VERSION) -> str:

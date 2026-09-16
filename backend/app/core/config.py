@@ -77,6 +77,14 @@ class Settings(BaseSettings):
     # Base URL the employee's consent link points at (the frontend).
     CONSENT_PORTAL_URL: str = "http://localhost:3000/consent"
 
+    # --- Document pass-through ---
+    # Hard cap on how long the platform may hold uploaded document bytes for a
+    # transfer nobody collects. Files are deleted as soon as the receiving
+    # company has them; this is the backstop, and it is stated verbatim to the
+    # employee in consent notice v2.0.0 - so it is a promise with a sweep behind
+    # it rather than a configurable intention.
+    UPLOAD_FILE_RETENTION_DAYS: int = Field(default=7, ge=1, le=30)
+
     # --- Transfers ---
     # Delivery grants are bearer capabilities for real documents, so they are
     # deliberately short-lived. Long enough for a batch job to pick one up,

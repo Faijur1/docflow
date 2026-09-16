@@ -41,6 +41,7 @@ from app.services.consent_notice import (
     CURRENT_NOTICE_VERSION,
     DEFAULT_LANGUAGE,
     NoticeContext,
+    permits_platform_custody,
     render_notice,
 )
 from app.services.notifications import NotificationSender
@@ -280,6 +281,7 @@ class ConsentService:
                 to_company=resolved.to_company["legal_name"],
                 document_types=tuple(resolved.transfer["requested_documents"]),
                 validity_days=settings.CONSENT_VALIDITY_DAYS,
+                file_retention_days=settings.UPLOAD_FILE_RETENTION_DAYS,
             ),
             version=CURRENT_NOTICE_VERSION,
         )
@@ -681,6 +683,7 @@ class ConsentService:
                 to_company=resolved.to_company["legal_name"],
                 document_types=tuple(resolved.transfer["requested_documents"]),
                 validity_days=settings.CONSENT_VALIDITY_DAYS,
+                file_retention_days=settings.UPLOAD_FILE_RETENTION_DAYS,
             ),
             version=CURRENT_NOTICE_VERSION,
         )
@@ -736,6 +739,7 @@ class ConsentService:
                 to_company=resolved.to_company["legal_name"],
                 document_types=tuple(resolved.transfer["requested_documents"]),
                 validity_days=settings.CONSENT_VALIDITY_DAYS,
+                file_retention_days=settings.UPLOAD_FILE_RETENTION_DAYS,
             ),
             version=CURRENT_NOTICE_VERSION,
         )
@@ -865,6 +869,24 @@ class ConsentService:
             .is_("consumed_at", "null")
             .execute()
         )
+
+    def platform_custody_permitted(self, transfer_id: UUID) -> bool:
+        """May the platform hold this transfer's document bytes?
+
+        Answered from the notice the employee actually read, not from what the
+        platform is capable of. A consent granted under v1.0.0 was given against
+        text saying "We do not store the contents of your documents", so that
+        transfer can only ever be fulfilled by the releasing company sending
+        files directly - the browser upload path is closed to it permanently.
+
+        Fails closed in every direction: no grant, a withdrawn or lapsed grant,
+        or an unrecognised notice version all mean no. Consent that is not
+        currently active is not consent to custody either.
+        """
+        grant = self._get_active_grant(transfer_id)
+        if grant is None:
+            return False
+        return permits_platform_custody(grant.get("consent_text_version"))
 
     def _enforce_request_budget(self, transfer_id: UUID) -> None:
         """Cap how many consent requests one transfer may generate.
