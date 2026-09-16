@@ -10,6 +10,16 @@ from typing import Annotated, Literal
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+# Sender domains that can never be a working production sender.
+#
+# resend.dev is the provider's own domain, offered so a new account can send
+# something before verifying anything of its own. It cannot be verified by a
+# customer, and it delivers only to the account owner.
+_UNVERIFIABLE_SENDER_DOMAINS = frozenset({"resend.dev"})
+
+# Reserved by RFC 2606 / RFC 6761 precisely so that they resolve to nothing.
+_RESERVED_SENDER_TLDS = frozenset({"test", "example", "invalid", "localhost"})
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -247,11 +257,62 @@ class Settings(BaseSettings):
             raise ValueError(
                 "EMAIL_PROVIDER is 'resend' but RESEND_API_KEY is not set."
             )
+        if self.ENVIRONMENT == "production" and self.EMAIL_PROVIDER == "resend":
+            self._reject_unverifiable_sender()
         if self.ENVIRONMENT == "production" and not self.COOKIE_SECURE:
             # A session cookie without Secure can be sent over plain HTTP, which
             # is how session hijacking happens.
             raise ValueError("COOKIE_SECURE must be true in production.")
         return self
+
+    def _reject_unverifiable_sender(self) -> None:
+        """Refuse to start on a sender address that cannot deliver.
+
+        Resend's shared sender, onboarding@resend.dev, works without verifying a
+        domain - and delivers ONLY to the address that owns the Resend account.
+        Every other recipient is refused with a 403, which this codebase
+        correctly treats as permanent and surfaces as "The message could not be
+        delivered."
+
+        In development that is a mild nuisance. In production it is the worst
+        shape a fault can take: every consent request to every employee fails,
+        each failure looks like an isolated delivery problem, and the platform
+        appears to be working. Consent is the one step nothing can proceed
+        without, so the whole product is down while reporting a glitch.
+
+        The check is by domain rather than by exact address. resend.dev is not a
+        domain any customer can verify, so no address on it can be a working
+        sender - rejecting only the default string would leave
+        'noreply@resend.dev' to fail the same way. Reserved TLDs are refused for
+        the same reason: they exist precisely so that they cannot receive mail.
+        """
+        address = self.EMAIL_FROM.strip()
+        # Tolerate the "Display Name <addr@example.com>" form.
+        if "<" in address and ">" in address:
+            address = address[address.index("<") + 1 : address.index(">")].strip()
+
+        if "@" not in address:
+            raise ValueError(f"EMAIL_FROM is not an email address: {self.EMAIL_FROM!r}")
+
+        domain = address.rsplit("@", 1)[1].lower().rstrip(".")
+
+        if domain in _UNVERIFIABLE_SENDER_DOMAINS or domain.endswith(
+            tuple(f".{d}" for d in _UNVERIFIABLE_SENDER_DOMAINS)
+        ):
+            raise ValueError(
+                f"EMAIL_FROM is {address!r}, which is a shared testing sender. "
+                "It delivers only to the address that owns the provider account, "
+                "so in production every consent request to an employee would "
+                "fail. Verify your own domain and send from an address on it."
+            )
+
+        tld = domain.rsplit(".", 1)[-1] if "." in domain else domain
+        if tld in _RESERVED_SENDER_TLDS:
+            raise ValueError(
+                f"EMAIL_FROM is {address!r}, on a reserved domain that cannot "
+                "receive or send mail. Use an address on a domain you have "
+                "verified with your email provider."
+            )
 
     @model_validator(mode="after")
     def _validate_production_origins(self) -> "Settings":

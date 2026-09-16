@@ -82,6 +82,7 @@ of the aggregate audit view beyond `AUDIT_TRANSFER_SCOPE_LIMIT`, and the
 | M-5 | No `Strict-Transport-Security` header | Sent in production only — see `HSTS_MAX_AGE_SECONDS` |
 | M-6 | `TrustedHostMiddleware` allowed `*.onrender.com`, i.e. every other Render customer's hostname | Driven by `ALLOWED_HOSTS`; production refuses to start without it |
 | L-5 | No production guard on `BACKEND_CORS_ORIGINS`; the localhost default would have shipped | Production rejects wildcard, plaintext and loopback origins at startup |
+| D-2 | `EMAIL_FROM` defaulted to Resend's shared sender, which delivers only to the provider account owner. Found by a real `NotificationError` on a consent request to a non-owner address: Resend answers 403, which is correctly treated as permanent. In production every consent request to every employee would have failed while each failure looked isolated and the service reported itself healthy | Production refuses to start on an unverifiable sender domain, by domain rather than by exact address |
 | — | One process-wide Supabase client shared across the request threadpool, corrupting its connection pool above ~20 concurrent callers (intermittent 500s and read timeouts) | Thread-local clients. Commit `cbe3ff0` |
 
 ---
@@ -98,7 +99,13 @@ ENVIRONMENT=production
 ALLOWED_HOSTS=docflow-api.onrender.com
 BACKEND_CORS_ORIGINS=https://docflow-portal.vercel.app
 COOKIE_SECURE=true
+EMAIL_FROM=noreply@your-verified-domain.com
 ```
+
+`EMAIL_FROM` must be on a domain verified with the email provider. The default,
+`onboarding@resend.dev`, is a shared sender that delivers only to the address
+owning the Resend account - so it works in development and fails for every real
+employee. Production refuses to start on it, and on any reserved domain.
 
 **Check the health probe before deploying.** `ALLOWED_HOSTS` is enforced on every
 request, so if the platform's health check arrives with a different `Host`

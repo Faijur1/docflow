@@ -38,6 +38,9 @@ PRODUCTION = dict(
     COOKIE_SECURE=True,
     EMAIL_PROVIDER="resend",
     RESEND_API_KEY="test-key",
+    # Not a reserved TLD: the sender guard refuses those, and this fixture is
+    # meant to be a configuration that SHOULD start.
+    EMAIL_FROM="noreply@docflow-mail.co",
     ALLOWED_HOSTS=["api.docflow.example"],
     BACKEND_CORS_ORIGINS=["https://portal.docflow.example"],
 )
@@ -165,3 +168,84 @@ def client_app() -> TestClient:
     from app.main import app
 
     return TestClient(app)
+
+
+# -----------------------------------------------------------------------------
+# The sender address
+# -----------------------------------------------------------------------------
+# A shared testing sender delivers only to the address that owns the provider
+# account. Everything else is refused with a 403, which this codebase treats as
+# permanent and reports as "The message could not be delivered."
+#
+# That is a nuisance in development and the worst shape of fault in production:
+# every consent request to every employee fails, each failure looks isolated,
+# and the service reports itself healthy. Consent is the step nothing proceeds
+# without, so the product is down while appearing to work.
+
+
+def test_production_refuses_the_shared_testing_sender() -> None:
+    with pytest.raises(ValidationError) as refused:
+        Settings(**{**PRODUCTION, "EMAIL_FROM": "onboarding@resend.dev"})
+    assert "shared testing sender" in str(refused.value)
+
+
+def test_the_guard_is_by_domain_not_by_exact_address() -> None:
+    """Rejecting only the default string would leave every sibling address.
+
+    noreply@resend.dev is not the documented default and fails in exactly the
+    same way, because the domain - not the mailbox - is what cannot be verified.
+    """
+    with pytest.raises(ValidationError):
+        Settings(**{**PRODUCTION, "EMAIL_FROM": "noreply@resend.dev"})
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "noreply@docflow.example",   # RFC 2606 reserved
+        "noreply@docflow.test",      # RFC 6761 reserved
+        "noreply@docflow.invalid",   # RFC 2606 reserved
+        "noreply@localhost",
+    ],
+)
+def test_production_refuses_reserved_sender_domains(sender) -> None:
+    """These exist so that they cannot receive or send mail."""
+    with pytest.raises(ValidationError):
+        Settings(**{**PRODUCTION, "EMAIL_FROM": sender})
+
+
+def test_production_refuses_a_sender_that_is_not_an_address() -> None:
+    with pytest.raises(ValidationError):
+        Settings(**{**PRODUCTION, "EMAIL_FROM": "DocFlow"})
+
+
+def test_production_accepts_a_verified_looking_sender() -> None:
+    settings = Settings(**{**PRODUCTION, "EMAIL_FROM": "noreply@docflow-mail.co"})
+    assert settings.EMAIL_FROM == "noreply@docflow-mail.co"
+
+
+def test_the_display_name_form_is_understood() -> None:
+    """'DocFlow <onboarding@resend.dev>' is the same mistake wearing a label."""
+    with pytest.raises(ValidationError):
+        Settings(**{**PRODUCTION, "EMAIL_FROM": "DocFlow <onboarding@resend.dev>"})
+
+    ok = Settings(
+        **{**PRODUCTION, "EMAIL_FROM": "DocFlow <noreply@docflow-mail.co>"}
+    )
+    assert ok.EMAIL_FROM == "DocFlow <noreply@docflow-mail.co>"
+
+
+def test_development_keeps_the_shared_sender() -> None:
+    """The default is right for development and must stay usable there.
+
+    A guard that makes local work impossible is a guard someone switches off.
+    """
+    settings = Settings(**BASE)
+    assert settings.EMAIL_FROM == "onboarding@resend.dev"
+    assert settings.EMAIL_PROVIDER == "logging"
+
+
+def test_the_guard_only_applies_to_the_resend_provider() -> None:
+    """Production requires resend anyway, but the check should not fire early."""
+    dev_like = Settings(**{**BASE, "EMAIL_FROM": "onboarding@resend.dev"})
+    assert dev_like.EMAIL_FROM == "onboarding@resend.dev"
