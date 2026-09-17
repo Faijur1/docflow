@@ -180,6 +180,13 @@ class TransferPublic(BaseModel):
     completed_at: datetime | None = None
     failure_code: str | None = None
     failure_detail: str | None = None
+
+    # How this transfer is fulfilled: "webhook" when the receiving company has
+    # an endpoint, "upload" when documents pass through DocFlow. Stated rather
+    # than inferred, so an interface does not have to guess from the absence of
+    # something, and never the endpoint URL itself.
+    fulfilment: str | None = None
+
     documents: list[TransferDocumentPublic] = Field(default_factory=list)
 
 

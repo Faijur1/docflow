@@ -358,6 +358,15 @@ export interface Transfer {
   completed_at: string | null;
   failure_code: string | null;
   failure_detail: string | null;
+
+  /**
+   * "webhook" when the receiving company has a delivery endpoint, "upload"
+   * when documents pass through DocFlow. Webhook always wins, so an upload
+   * control must never appear on a "webhook" transfer - the API would refuse
+   * it, and a control that always fails is worse than no control.
+   */
+  fulfilment: "webhook" | "upload" | null;
+
   documents: TransferDocument[];
 }
 

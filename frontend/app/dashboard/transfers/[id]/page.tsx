@@ -26,7 +26,7 @@
 
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import {
   Button,
@@ -58,9 +58,11 @@ import {
   getTransfer,
   requestConsent,
   startTransfer,
+  uploadDocument,
   type DocumentType,
   type Session,
   type Transfer,
+  type TransferDocument,
   type TransferStart,
 } from "@/lib/portal";
 
@@ -738,8 +740,17 @@ function ReceiptsCard({
   return (
     <Card>
       <SectionTitle>Documents</SectionTitle>
+      {/*
+        This line used to read "DocFlow holds no document content at any
+        point". On a webhook transfer that is still true. On an upload
+        transfer it is not, and consent notice v2.0.0 exists precisely because
+        it stopped being true - so the screen must not keep making the older,
+        stronger promise.
+      */}
       <p className="mt-1 text-[14px] leading-relaxed text-ink-muted">
-        Checksums only. DocFlow holds no document content at any point.
+        {transfer.fulfilment === "upload"
+          ? "Documents you upload are encrypted, held only until the receiving company collects them, and deleted immediately afterwards."
+          : "Checksums only. Documents are delivered straight to the receiving company's endpoint and never pass through DocFlow."}
       </p>
 
       <ul className="mt-4 divide-y divide-line">
@@ -772,6 +783,29 @@ function ReceiptsCard({
                     and ask for it to be sent again.
                   </Notice>
                 </div>
+              )}
+
+              {canUpload(transfer, role, document) && (
+                <UploadControl
+                  transfer={transfer}
+                  documentType={document.document_type}
+                  onUploaded={onFiled}
+                />
+              )}
+
+              {role === "releasing" && document.in_custody && (
+                <p className="mt-2 text-[13px] text-ink-faint">
+                  Uploaded and waiting for{" "}
+                  {transfer.to_company_name ?? "the receiving company"} to
+                  collect it. It is deleted as soon as they do.
+                </p>
+              )}
+
+              {document.collected_at && (
+                <p className="mt-2 text-[13px] text-ink-faint">
+                  Collected {formatDateTime(document.collected_at)}. The file is
+                  no longer held by DocFlow.
+                </p>
               )}
 
               {receiptable && !mine && !isOpen && (
@@ -810,6 +844,138 @@ function ReceiptsCard({
         })}
       </ul>
     </Card>
+  );
+}
+
+/**
+ * Whether to offer an upload for one document.
+ *
+ * THIS IS THE CONSENT SCOPE MADE VISIBLE
+ * --------------------------------------
+ * The employee consented to specific documents, and only those may pass
+ * through the platform. The API enforces that independently and is the real
+ * control - but a screen that offered a control for an unconsented document
+ * would teach the user that the scope is advisory and that refusals are
+ * glitches. Rendering nothing says the opposite, and says it before they pick
+ * a file.
+ *
+ * Every condition here has a matching refusal in the API. None of them is a
+ * substitute for it.
+ */
+function canUpload(
+  transfer: Transfer,
+  role: Role,
+  document: TransferDocument,
+): boolean {
+  return (
+    // Only the side that holds the documents.
+    role === "releasing" &&
+    // Webhook always wins; there is no upload path on those transfers.
+    transfer.fulfilment === "upload" &&
+    // Custody exists only while the transfer is running.
+    transfer.status === "in_progress" &&
+    // The consent scope. Not requested_documents - the employee may have
+    // narrowed it, and what was asked for is not what was agreed.
+    transfer.consented_scope.includes(document.document_type) &&
+    // Already uploaded and waiting to be collected.
+    !document.in_custody &&
+    // Already collected. Re-uploading would put a document back into custody
+    // that the employee was told had been deleted.
+    !document.collected_at
+  );
+}
+
+/** Accepted formats, matching the server's magic-byte check. */
+const ACCEPTED = ["application/pdf", "image/png", "image/jpeg"];
+const MAX_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Upload one document.
+ *
+ * The client-side checks on type and size are a COURTESY, not a control: they
+ * turn a wasted round trip into an instant answer. The server re-reads the
+ * file's magic bytes and its real length regardless, because everything here
+ * is supplied by the caller and a determined one simply would not run it.
+ */
+function UploadControl({
+  transfer,
+  documentType,
+  onUploaded,
+}: {
+  transfer: Transfer;
+  documentType: DocumentType;
+  onUploaded: () => Promise<void>;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function onPick(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    // Let the same file be chosen again after a failure; without this the
+    // input holds the old value and picking it again fires no event.
+    event.target.value = "";
+    if (!file) return;
+
+    if (!ACCEPTED.includes(file.type)) {
+      setError("That file must be a PDF, PNG or JPEG.");
+      return;
+    }
+    if (file.size > MAX_BYTES) {
+      setError("That file is larger than 10 MB.");
+      return;
+    }
+    if (file.size === 0) {
+      setError("That file is empty.");
+      return;
+    }
+
+    setError(null);
+    setBusy(true);
+    try {
+      await uploadDocument(transfer.id, documentType, file);
+      await onUploaded();
+    } catch (cause) {
+      setError(
+        cause instanceof PortalError
+          ? cause.message
+          : "The document was not uploaded.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mt-3">
+      <input
+        ref={input}
+        type="file"
+        className="sr-only"
+        accept={ACCEPTED.join(",")}
+        disabled={busy}
+        onChange={onPick}
+      />
+      <Button
+        variant="secondary"
+        disabled={busy}
+        onClick={() => input.current?.click()}
+      >
+        {busy ? "Uploading..." : "Upload this document"}
+      </Button>
+
+      <p className="mt-2 text-[13px] text-ink-faint">
+        PDF, PNG or JPEG, up to 10 MB. It is encrypted on arrival, held only
+        until {transfer.to_company_name ?? "the receiving company"} collects it,
+        and deleted immediately afterwards.
+      </p>
+
+      {error && (
+        <div className="mt-2">
+          <Notice tone="error">{error}</Notice>
+        </div>
+      )}
+    </div>
   );
 }
 

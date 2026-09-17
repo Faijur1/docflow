@@ -542,6 +542,16 @@ class TransferService:
             },
             "has_active_consent": grant is not None,
             "consented_scope": grant["scope_documents"] if grant else [],
+            # Derived, and deliberately not the endpoint URL. The interface
+            # needs to know which way this transfer is fulfilled - offering an
+            # upload on a webhook transfer would be a control that always
+            # fails - but a receiving company's endpoint is not the other
+            # party's business.
+            "fulfilment": (
+                "webhook"
+                if (transfer.get("metadata") or {}).get("delivery_endpoint")
+                else "upload"
+            ),
             "documents": documents,
         }
 

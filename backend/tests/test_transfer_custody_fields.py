@@ -218,3 +218,53 @@ def test_json_response_carries_the_new_fields(service, db, blobs):
     assert doc["in_custody"] is True
     assert doc["media_type"] == "application/pdf"
     assert doc["collected_at"] is None
+
+
+# -----------------------------------------------------------------------------
+# Which way the transfer is fulfilled
+# -----------------------------------------------------------------------------
+
+
+def test_upload_transfer_reports_upload_fulfilment(service, db, blobs):
+    transfer_id = _held(db, blobs)
+    _seed_parties(db, transfer_id)
+
+    transfer = service.get_transfer(
+        transfer_id=uuid.UUID(transfer_id), company_id=uuid.UUID(OLD_CO)
+    )
+    assert transfer["fulfilment"] == "upload"
+
+
+def test_endpoint_transfer_reports_webhook_fulfilment(service, db, blobs):
+    """Webhook always wins, and the interface has to be able to tell.
+
+    Offering an upload control on a webhook transfer would be a control that
+    always fails: the API refuses custody on that path outright.
+    """
+    transfer_id = _held(db, blobs, endpoint="https://receiver.example/hook")
+    _seed_parties(db, transfer_id)
+
+    transfer = service.get_transfer(
+        transfer_id=uuid.UUID(transfer_id), company_id=uuid.UUID(OLD_CO)
+    )
+    assert transfer["fulfilment"] == "webhook"
+
+
+def test_the_endpoint_url_is_never_in_the_response(service, db, blobs):
+    """Which WAY a transfer is fulfilled is both parties' business.
+
+    WHERE the receiving company's endpoint lives is not. The derived field
+    exists so the interface never needs the URL to work this out.
+    """
+    endpoint = "https://receiver.example/secret-hook-path"
+    transfer_id = _held(db, blobs, endpoint=endpoint)
+    _seed_parties(db, transfer_id)
+
+    payload = TransferPublic.model_validate(
+        service.get_transfer(
+            transfer_id=uuid.UUID(transfer_id), company_id=uuid.UUID(NEW_CO)
+        )
+    ).model_dump_json()
+
+    assert endpoint not in payload
+    assert "secret-hook-path" not in payload
