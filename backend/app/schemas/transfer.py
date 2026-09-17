@@ -124,7 +124,17 @@ class EmployeeReferencePublic(BaseModel):
 
 
 class TransferDocumentPublic(BaseModel):
-    """A per-document receipt. Metadata only - never content."""
+    """A per-document receipt. Metadata only - never content.
+
+    Extra fields are FORBIDDEN rather than ignored. The row behind this model
+    carries the wrapped data key, the storage path and the nonce, and the
+    default "ignore" would drop them quietly - which looks identical to being
+    safe right up until someone widens the query and adds a field name that
+    happens to match. Forbidding makes that mistake fail in the tests instead
+    of shipping.
+    """
+
+    model_config = ConfigDict(extra="forbid")
 
     document_type: DocumentType
     status: str
@@ -134,6 +144,19 @@ class TransferDocumentPublic(BaseModel):
     sent_at: datetime | None = None
     received_at: datetime | None = None
     failure_code: str | None = None
+
+    # What kind of file is held, from the magic-byte check at upload. Lets the
+    # interface name the download before fetching it.
+    media_type: str | None = None
+
+    # When the receiving company took delivery. Visible to both parties: this
+    # is the handover record, and the sender seeing it is the point.
+    collected_at: datetime | None = None
+
+    # Whether bytes are held right now, derived from an unpurged storage path.
+    # The interface needs "is there something to collect"; it must never need
+    # to know where the object lives.
+    in_custody: bool = False
 
 
 class TransferPublic(BaseModel):

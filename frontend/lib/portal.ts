@@ -298,6 +298,24 @@ export interface TransferDocument {
   sent_at: string | null;
   received_at: string | null;
   failure_code: string | null;
+
+  /** What kind of file is held, established by the magic-byte check at upload. */
+  media_type: string | null;
+
+  /**
+   * When the receiving company took delivery. Both parties see this: it is the
+   * handover record, and the sender seeing it is the point.
+   */
+  collected_at: string | null;
+
+  /**
+   * Whether DocFlow is holding bytes for this document right now.
+   *
+   * Drives both halves of the interface: the sender offers an upload while
+   * this is false, and the receiver offers a download while it is true.
+   * Collection clears it, because collection destroys the bytes.
+   */
+  in_custody: boolean;
 }
 
 export interface Transfer {

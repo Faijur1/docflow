@@ -247,6 +247,16 @@ This is acceptable for building and for internal testing. It is not acceptable
 the first time a real releasing company uploads a real file for a real
 receiving company. Treat it as a gate on production use, not as a backlog item.
 
+**Piece 7 raises this risk rather than adding to it.** Until the UIs exist, the
+only way to put a file into custody is an API key minted from the command line,
+held by someone who knows what they are doing. The upload UI replaces that with
+a file picker available to any signed-in company user, and the download UI puts
+the result one click away in a browser - the two ends of the exact path a
+malicious file would take. Nothing about the threat changes; the number of
+people who can walk it, and the software that opens the result, both change a
+lot. Scanning should land with or immediately after Piece 7, not after the
+first real transfer.
+
 ---
 
 ## Rough shape of the work

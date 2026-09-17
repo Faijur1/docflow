@@ -505,12 +505,24 @@ class TransferService:
         transfer = self._get_transfer_as_party(transfer_id, company_id)
 
         grant = self._get_active_grant(transfer_id)
-        documents = (
-            self._db.table("transfer_documents")
-            .select("*")
-            .eq("transfer_id", str(transfer_id))
-            .execute()
-        ).data
+        # An explicit projection, not select("*"). This row carries the wrapped
+        # data key and the storage path, and a transfer response is readable by
+        # BOTH parties. The response schema would drop them, but that is a
+        # silent protection that holds only while nobody adds a field; not
+        # reading them is a protection that holds regardless.
+        documents = [
+            self._public_document(row)
+            for row in (
+                self._db.table("transfer_documents")
+                .select(
+                    "document_type,status,sender_checksum,receiver_checksum,"
+                    "sender_size_bytes,sent_at,received_at,failure_code,"
+                    "media_type,collected_at,storage_path,bytes_deleted_at"
+                )
+                .eq("transfer_id", str(transfer_id))
+                .execute()
+            ).data
+        ]
 
         employee = self._get_employee(transfer["employee_ref_id"])
 
@@ -531,6 +543,35 @@ class TransferService:
             "has_active_consent": grant is not None,
             "consented_scope": grant["scope_documents"] if grant else [],
             "documents": documents,
+        }
+
+    @staticmethod
+    def _public_document(row: dict) -> dict:
+        """Shape one document row for a response, deriving custody state.
+
+        `in_custody` is derived rather than stored. The underlying truth is a
+        storage path that has not yet been purged, and exposing either column
+        raw would tell both parties where the object lives; the question the
+        interface actually has is "is there a file here to collect", which is a
+        boolean.
+
+        `collected_at` is deliberately visible to both parties. The releasing
+        company learning when their document was picked up is the point of a
+        handover record, not a leak.
+        """
+        return {
+            "document_type": row["document_type"],
+            "status": row["status"],
+            "sender_checksum": row.get("sender_checksum"),
+            "receiver_checksum": row.get("receiver_checksum"),
+            "sender_size_bytes": row.get("sender_size_bytes"),
+            "sent_at": row.get("sent_at"),
+            "received_at": row.get("received_at"),
+            "failure_code": row.get("failure_code"),
+            "media_type": row.get("media_type"),
+            "collected_at": row.get("collected_at"),
+            "in_custody": bool(row.get("storage_path"))
+            and not row.get("bytes_deleted_at"),
         }
 
     # =========================================================================
