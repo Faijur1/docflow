@@ -37,6 +37,7 @@ from app.core.otp import (
 )
 from app.core.rate_limit import RateLimitExceeded
 from app.services.audit_service import AuditService
+from app.services.document_custody import REASON_WITHDRAWN, purge_transfer_documents
 from app.services.consent_notice import (
     CURRENT_NOTICE_VERSION,
     DEFAULT_LANGUAGE,
@@ -497,6 +498,33 @@ class ConsentService:
         )
         token_row = result.data[0]
 
+        # Send the link. Without this the token is minted and immediately
+        # unreachable: the response deliberately carries no token, so nothing
+        # and nobody can complete the withdrawal. That was the state of this
+        # method until now - the endpoint answered 201, the portal said "check
+        # your email", and no email existed. DPDP s.6(6) requires withdrawal to
+        # be as easy as granting, and the consent notice promises it in those
+        # words, so an unsendable link is a broken promise rather than a gap.
+        consent_url = f"{settings.CONSENT_PORTAL_URL}/{plaintext}"
+        try:
+            self._notifier.send_withdrawal_request(
+                email=employee["email"],
+                employee_name=employee["full_name"],
+                consent_url=consent_url,
+                from_company=self._get_company(transfer["from_company_id"])[
+                    "legal_name"
+                ],
+                to_company=self._get_company(transfer["to_company_id"])["legal_name"],
+            )
+        except Exception:
+            # The token stays valid: a delivery failure is not a reason to make
+            # withdrawal harder, and a retry reuses this machinery. Logged
+            # without the address or the link.
+            logger.exception(
+                "Could not deliver the withdrawal link for transfer %s", transfer_id
+            )
+            raise
+
         self._audit.record(
             actor_type="employee",
             actor_id=employee["id"],
@@ -770,13 +798,40 @@ class ConsentService:
         return result.data[0]
 
     def _handle_post_withdrawal(self, resolved: ResolvedToken) -> None:
-        """Stop a transfer that has not already completed.
+        """Stop a transfer that has not already completed, and release any bytes.
 
         Withdrawal halts future processing; it cannot recall documents already
         delivered, and the notice says so plainly.
+
+        What it CAN do, and what notice v2.0.0 promises it does, is delete
+        documents the platform is still holding: "Withdrawing stops any transfer
+        that has not already completed, and deletes any documents we are holding
+        for it." Anything already collected is beyond reach and is left alone -
+        the row still records that it moved, which is the honest position rather
+        than a deletion that implies a recall.
+
+        The purge runs before the status change. If it ran after, a failure
+        between the two would leave a cancelled transfer still holding files,
+        which is the combination the promise exists to rule out.
         """
         status = resolved.transfer["status"]
         transfer_id = UUID(resolved.transfer["id"])
+
+        purged = purge_transfer_documents(
+            self._db,
+            self._audit,
+            transfer_id=transfer_id,
+            reason=REASON_WITHDRAWN,
+            company_id=resolved.transfer["to_company_id"],
+            actor_type="employee",
+            actor_id=resolved.employee["id"],
+        )
+        if purged:
+            logger.info(
+                "Withdrawal released %s held document(s) for transfer %s",
+                purged,
+                transfer_id,
+            )
 
         if status in ("requested", "consent_pending", "consented"):
             self._update_transfer_status(transfer_id, "cancelled")

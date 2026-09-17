@@ -99,6 +99,80 @@ This link is personal to you. Please do not forward it.
     )
 
 
+def withdrawal_request_email(
+    *, employee_name: str, from_company: str, to_company: str, consent_url: str
+) -> EmailContent:
+    """The message carrying the withdrawal link. Contains no OTP.
+
+    Deliberately not the consent_request wording. Someone who is trying to stop
+    a transfer must not receive a message asking them to approve one - at best
+    it reads as a system that did not hear them, at worst as a second request
+    they have to refuse again. Every sentence here is about stopping.
+
+    It also states what withdrawal can and cannot do, because the consent notice
+    does and the two must agree: it halts a transfer that has not finished and
+    deletes documents still held, but it cannot recall what was already
+    delivered. Promising a recall in an email would be a promise nothing can
+    keep.
+    """
+    name = html.escape(employee_name)
+    old = html.escape(from_company)
+    new = html.escape(to_company)
+    url = html.escape(consent_url, quote=True)
+
+    text = f"""Hello {employee_name},
+
+You asked to withdraw your consent for the transfer of your employment
+documents from {from_company} to {to_company}.
+
+To confirm, open this link:
+
+{consent_url}
+
+You will be asked for a one-time password, sent in a separate email, to
+confirm it is really you. Withdrawing is as easy as giving consent was, and
+you do not need to give a reason.
+
+Once confirmed, we stop the transfer if it has not already finished, and delete
+any of your documents we are still holding for it. We cannot recall documents
+that have already been delivered to {to_company}.
+
+If you did not ask for this, you can ignore this email. Nothing changes unless
+you confirm using the link above.
+
+This link is personal to you. Please do not forward it.
+"""
+
+    body = (
+        f"<p>Hello {name},</p>"
+        f"<p>You asked to withdraw your consent for the transfer of your "
+        f"employment documents from <strong>{old}</strong> to "
+        f"<strong>{new}</strong>.</p>"
+        "<p>To confirm:</p>"
+        f'<p style="margin:24px 0"><a href="{url}" '
+        'style="background:#b42318;color:#ffffff;text-decoration:none;'
+        'padding:11px 20px;border-radius:6px;display:inline-block">'
+        "Confirm withdrawal</a></p>"
+        "<p>You will be asked for a one-time password, sent in a separate "
+        "email, to confirm it is really you. Withdrawing is as easy as giving "
+        "consent was, and you do not need to give a reason.</p>"
+        f"<p>Once confirmed, we stop the transfer if it has not already "
+        f"finished, and delete any of your documents we are still holding for "
+        f"it. We cannot recall documents that have already been delivered to "
+        f"<strong>{new}</strong>.</p>"
+        "<p>If you did not ask for this, you can ignore this email. Nothing "
+        "changes unless you confirm using the link above.</p>"
+        '<p style="color:#6b7280;font-size:13px">This link is personal to you. '
+        "Please do not forward it.</p>"
+    )
+
+    return EmailContent(
+        subject="Confirm withdrawing your consent",
+        text=text,
+        html=_wrap(body),
+    )
+
+
 def otp_email(*, otp: str, expires_in_minutes: int) -> EmailContent:
     """The message carrying the one-time password. Contains no link.
 

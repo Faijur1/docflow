@@ -34,6 +34,11 @@ from supabase import Client
 
 from app.core.config import settings
 from app.services.audit_service import AuditService
+from app.services.document_custody import (
+    REASON_EXPIRED,
+    purge_document,
+    retention_cutoff,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -424,6 +429,135 @@ class SweepService:
     # Orchestration
     # =========================================================================
 
+    # =========================================================================
+    # 7. Release document bytes past their promised life
+    # =========================================================================
+
+    def purge_expired_document_custody(self) -> SweepResult:
+        """Delete held documents older than the retention cap, and fail their
+        transfers.
+
+        This sweep is the only thing standing behind a promise made to the
+        employee in their own words. Consent notice v2.0.0 says that where
+        documents pass through DocFlow, "if the transfer is not completed, they
+        are deleted in any case within N days" - and N comes from the same
+        setting this reads. Nothing else in the system enforces that sentence.
+
+        The transfer is failed rather than left in progress. Once the bytes are
+        gone it can never complete, and a transfer that sits looking live while
+        being permanently unfinishable tells both companies nothing. An explicit
+        failure code is something they can see and act on - the releasing
+        company can start again, which is the only remaining route.
+
+        Idempotent: a purged row no longer matches, because the query wants a
+        storage path with no deletion recorded against it.
+        """
+        result = SweepResult("purge_expired_document_custody")
+        cutoff = retention_cutoff()
+
+        rows = (
+            self._db.table("transfer_documents")
+            .select("id,transfer_id,document_type,storage_path,storage_bytes,"
+                    "uploaded_at,bytes_deleted_at")
+            .limit(self._limit)
+            .execute()
+        ).data
+
+        stranded: set[str] = set()
+
+        for row in rows:
+            if not row.get("storage_path") or row.get("bytes_deleted_at"):
+                continue
+            uploaded = _parse(row.get("uploaded_at"))
+            # Fail closed on an unreadable timestamp: a document whose age
+            # cannot be established is not evidence that it is young enough to
+            # keep. Holding it longer is the outcome the cap exists to prevent.
+            if uploaded is not None and uploaded > cutoff:
+                continue
+
+            result.examined += 1
+            transfer_id = row["transfer_id"]
+            try:
+                purged = purge_document(
+                    self._db,
+                    self._audit,
+                    row=row,
+                    transfer_id=UUID(transfer_id),
+                    reason=REASON_EXPIRED,
+                    actor_type="system",
+                )
+                if purged:
+                    result.changed += 1
+                    stranded.add(transfer_id)
+            except Exception:
+                logger.exception(
+                    "Failed to purge expired document %s", row["id"]
+                )
+                result.failed += 1
+                result.failures.append(row["id"])
+
+        for transfer_id in sorted(stranded):
+            self._fail_stranded_transfer(transfer_id)
+
+        if result.changed:
+            self._audit.record(
+                actor_type="system",
+                action="transfer_document.purged_batch",
+                entity_type="transfer_document",
+                metadata={
+                    "count": result.changed,
+                    "transfers_failed": len(stranded),
+                    "retention_days": settings.UPLOAD_FILE_RETENTION_DAYS,
+                },
+            )
+        return result
+
+    def _fail_stranded_transfer(self, transfer_id: str) -> None:
+        """Fail a transfer whose documents were deleted before collection.
+
+        Only from in_progress: a transfer that already reached a terminal state
+        needs nothing, and the 0004 trigger would refuse the transition anyway.
+        """
+        rows = (
+            self._db.table("transfers")
+            .select("id,status")
+            .eq("id", transfer_id)
+            .limit(1)
+            .execute()
+        ).data
+        if not rows or rows[0]["status"] != "in_progress":
+            return
+
+        try:
+            (
+                self._db.table("transfers")
+                .update(
+                    {
+                        "status": "failed",
+                        "failure_code": "documents_expired",
+                        "failure_detail": (
+                            "Documents were not collected within the retention "
+                            "period and have been deleted."
+                        ),
+                    }
+                )
+                .eq("id", transfer_id)
+                .execute()
+            )
+            self._audit.record(
+                actor_type="system",
+                action="transfer.failed",
+                entity_type="transfer",
+                entity_id=transfer_id,
+                transfer_id=transfer_id,
+                metadata={"failure_code": "documents_expired"},
+            )
+        except Exception:
+            logger.exception(
+                "Purged documents for transfer %s but could not fail it",
+                transfer_id,
+            )
+
     def run_all(self) -> list[SweepResult]:
         """Run every sweep in dependency order.
 
@@ -439,6 +573,7 @@ class SweepService:
             self.purge_consent_tokens,
             self.schedule_employee_retention,
             self.purge_employee_references,
+            self.purge_expired_document_custody,
         )
 
         results: list[SweepResult] = []

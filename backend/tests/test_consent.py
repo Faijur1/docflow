@@ -178,14 +178,29 @@ class CapturingNotifier:
 
     def __init__(self) -> None:
         self.consent_urls: list[str] = []
+        self.withdrawal_urls: list[str] = []
+        self.reset_urls: list[str] = []
         self.otps: list[str] = []
 
     def send_consent_request(self, *, email, employee_name, consent_url,
                              from_company, to_company):
         self.consent_urls.append(consent_url)
 
+    # Captured separately from consent_urls on purpose. The withdrawal link was
+    # minted and never sent, and a stub that pooled both would have recorded a
+    # delivery that never happened.
+    def send_withdrawal_request(self, *, email, employee_name, consent_url,
+                                from_company, to_company):
+        self.withdrawal_urls.append(consent_url)
+
     def send_otp(self, *, email, otp, expires_in_minutes):
         self.otps.append(otp)
+
+    # Not used by the consent flow, but present so this stub matches the real
+    # protocol. A stub with a narrower shape than production is how a missing
+    # sender method stays invisible until a customer meets it.
+    def send_password_reset(self, *, email, full_name, reset_url, expires_in_minutes):
+        self.reset_urls.append(reset_url)
 
 
 # -----------------------------------------------------------------------------

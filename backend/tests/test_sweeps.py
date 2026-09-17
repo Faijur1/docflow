@@ -592,7 +592,8 @@ def test_run_all_is_idempotent(sweeps: SweepService, db: StubClient) -> None:
 
 def test_run_all_reports_every_sweep(sweeps: SweepService) -> None:
     results = sweeps.run_all()
-    assert len(results) == 6
+    # The names, in order - not a count. A sweep added or reordered should
+    # require saying which one and where, rather than bumping a number.
     assert [r.name for r in results] == [
         "expire_consent_invitations",
         "expire_lapsed_consents",
@@ -600,6 +601,7 @@ def test_run_all_reports_every_sweep(sweeps: SweepService) -> None:
         "purge_consent_tokens",
         "schedule_employee_retention",
         "purge_employee_references",
+        "purge_expired_document_custody",
     ]
 
 

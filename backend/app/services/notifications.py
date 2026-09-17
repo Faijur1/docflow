@@ -35,6 +35,7 @@ import httpx
 from app.core.config import settings
 from app.core.otp import mask_email
 from app.services.email_templates import (
+    withdrawal_request_email,
     consent_request_email,
     otp_email,
     password_reset_email,
@@ -66,6 +67,16 @@ class NotificationSender(Protocol):
     """Delivers consent links and OTPs to an employee."""
 
     def send_consent_request(
+        self,
+        *,
+        email: str,
+        employee_name: str,
+        consent_url: str,
+        from_company: str,
+        to_company: str,
+    ) -> None: ...
+
+    def send_withdrawal_request(
         self,
         *,
         email: str,
@@ -119,6 +130,23 @@ class LoggingNotificationSender:
     ) -> None:
         logger.warning(
             "[DEV ONLY] Consent request (%s -> %s) would be emailed to %s: %s",
+            from_company,
+            to_company,
+            email,
+            consent_url,
+        )
+
+    def send_withdrawal_request(
+        self,
+        *,
+        email: str,
+        employee_name: str,
+        consent_url: str,
+        from_company: str,
+        to_company: str,
+    ) -> None:
+        logger.warning(
+            "[DEV ONLY] Withdrawal request (%s -> %s) would be emailed to %s: %s",
             from_company,
             to_company,
             email,
@@ -191,6 +219,23 @@ class ResendNotificationSender:
             consent_url=consent_url,
         )
         self._send(email, content, purpose="consent_request")
+
+    def send_withdrawal_request(
+        self,
+        *,
+        email: str,
+        employee_name: str,
+        consent_url: str,
+        from_company: str,
+        to_company: str,
+    ) -> None:
+        content = withdrawal_request_email(
+            employee_name=employee_name,
+            from_company=from_company,
+            to_company=to_company,
+            consent_url=consent_url,
+        )
+        self._send(email, content, purpose="withdrawal_request")
 
     def send_otp(self, *, email: str, otp: str, expires_in_minutes: int) -> None:
         content = otp_email(otp=otp, expires_in_minutes=expires_in_minutes)
