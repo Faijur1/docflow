@@ -76,14 +76,36 @@ async function call<T>(
 
   const body = await response.json().catch(() => null);
 
-  if (!response.ok) {
-    const message =
-      (body as { error?: { message?: string } })?.error?.message ??
-      "Something went wrong.";
-    throw new PortalError(message, response.status);
-  }
+  if (!response.ok) throw errorFrom(body, response.status);
 
   return body as T;
+}
+
+/**
+ * The API's error shape, in one place.
+ *
+ * Shared by all three transports below. The JSON helper, the upload and the
+ * download fail in exactly the same way as far as a caller is concerned, and
+ * the alternative is three copies of this that drift apart.
+ */
+function errorFrom(body: unknown, status: number): PortalError {
+  const message =
+    (body as { error?: { message?: string } } | null)?.error?.message ??
+    "Something went wrong.";
+  return new PortalError(message, status);
+}
+
+/** An error response always carries JSON, even when success would not. */
+async function errorFromResponse(response: Response): Promise<PortalError> {
+  const body = await response.json().catch(() => null);
+  return errorFrom(body, response.status);
+}
+
+function unreachable(): PortalError {
+  return new PortalError(
+    "We couldn't reach the service. Check your connection and try again.",
+    0,
+  );
 }
 
 // -----------------------------------------------------------------------------
@@ -486,4 +508,140 @@ export function cancelTransfer(transferId: string): Promise<Transfer> {
     `/api/v1/transfers/${encodeURIComponent(transferId)}/cancel`,
     { method: "POST" },
   );
+}
+
+// -----------------------------------------------------------------------------
+// Documents
+// -----------------------------------------------------------------------------
+//
+// These cannot go through call(). It sets Content-Type: application/json on
+// every request and ends with response.json(), and both are wrong here:
+//
+//   * An upload must NOT set Content-Type at all. The browser has to write it,
+//     because only the browser knows the multipart boundary it generated.
+//     Setting it by hand produces a body the server cannot parse.
+//   * A download returns a PDF, so response.json() would throw on success.
+//
+// What they keep from call() is everything that matters for auth: the session
+// cookie, the CSRF header, and one error shape.
+
+export interface DocumentUpload {
+  transfer_id: string;
+  document_type: DocumentType;
+  status: string;
+  sender_checksum: string;
+  size_bytes: number;
+  uploaded_at: string;
+  /** Consented documents this transfer is still waiting on. */
+  awaiting_upload: DocumentType[];
+}
+
+/**
+ * Hand one document to the platform, for the releasing company.
+ *
+ * Only documents the employee consented to are accepted, and the server is the
+ * authority on that - any check in the interface is a courtesy that saves a
+ * round trip, never the control.
+ */
+export async function uploadDocument(
+  transferId: string,
+  documentType: DocumentType,
+  file: File,
+): Promise<DocumentUpload> {
+  if (!API_BASE) throw new PortalError("This portal is not configured correctly.", 0);
+
+  const form = new FormData();
+  form.append("file", file);
+
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE}/transfers/${transferId}/documents/${documentType}`,
+      {
+        method: "POST",
+        body: form,
+        // Deliberately only the CSRF header. Adding Content-Type here would
+        // override the multipart boundary and break the request.
+        headers: { [CSRF_HEADER]: CSRF_VALUE },
+        credentials: "include",
+        cache: "no-store",
+      },
+    );
+  } catch {
+    throw unreachable();
+  }
+
+  if (!response.ok) throw await errorFromResponse(response);
+
+  return (await response.json()) as DocumentUpload;
+}
+
+export interface CollectedDocument {
+  blob: Blob;
+  /** Named by the SERVER, from the document type - never the uploaded name. */
+  filename: string;
+  mediaType: string;
+}
+
+/**
+ * Collect one held document, for the receiving company.
+ *
+ * THIS IS DESTRUCTIVE. The server releases the bytes once the response has
+ * been delivered, so a successful call is the only chance to keep the file;
+ * after it, the document is gone from DocFlow and the only recovery is asking
+ * the releasing company to upload it again. Callers must confirm with the user
+ * before calling this, not after.
+ */
+export async function collectDocument(
+  transferId: string,
+  documentType: DocumentType,
+): Promise<CollectedDocument> {
+  if (!API_BASE) throw new PortalError("This portal is not configured correctly.", 0);
+
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE}/transfers/${transferId}/documents/${documentType}`,
+      {
+        method: "GET",
+        headers: { [CSRF_HEADER]: CSRF_VALUE },
+        credentials: "include",
+        cache: "no-store",
+      },
+    );
+  } catch {
+    throw unreachable();
+  }
+
+  if (!response.ok) throw await errorFromResponse(response);
+
+  const blob = await response.blob();
+
+  return {
+    blob,
+    filename: filenameFrom(response) ?? documentType,
+    mediaType: blob.type || "application/octet-stream",
+  };
+}
+
+/**
+ * Read the server's chosen filename.
+ *
+ * Requires the API to list Content-Disposition in Access-Control-Expose-Headers;
+ * it is not CORS-safelisted, so a browser hides it otherwise. Returns null when
+ * it cannot be read, and the caller falls back to the document type rather than
+ * reconstructing the server's naming rule here - one place decides what a
+ * downloaded document is called.
+ */
+function filenameFrom(response: Response): string | null {
+  const header = response.headers.get("Content-Disposition");
+  if (!header) return null;
+
+  const match = /filename="([^"]+)"/.exec(header);
+  if (!match) return null;
+
+  // Never trust a path out of a header. A filename is a leaf name, and one
+  // containing separators has no legitimate reading.
+  const name = match[1].split(/[/\\]/).pop() ?? "";
+  return name && name !== "." && name !== ".." ? name : null;
 }

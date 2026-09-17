@@ -591,6 +591,27 @@ def test_preflight_allows_the_csrf_header(client: TestClient) -> None:
     assert CSRF_HEADER.lower() in allowed
 
 
+def test_download_filename_is_readable_by_the_portal(client: TestClient) -> None:
+    """Content-Disposition must be exposed, or the portal cannot read it.
+
+    It is not a CORS-safelisted response header, so a browser hides it from
+    script on a cross-origin response even though the header was sent. The
+    symptom is not an error - it is headers.get() returning null and the
+    download silently acquiring an invented name.
+
+    That matters because the server names these files deliberately: from the
+    document type, never from the name the releasing company uploaded, since
+    those routinely contain the employee's own name. Hiding the header would
+    push that naming rule into the browser to be reimplemented.
+    """
+    response = client.get(
+        "/api/v1/health", headers={"Origin": "http://localhost:3000"}
+    )
+
+    exposed = response.headers.get("access-control-expose-headers", "").lower()
+    assert "content-disposition" in exposed
+
+
 def test_preflight_still_refuses_an_unlisted_origin(client: TestClient) -> None:
     """Widening headers must not have widened origins."""
     response = client.options(

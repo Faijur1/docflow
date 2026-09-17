@@ -51,6 +51,14 @@ def create_app() -> FastAPI:
         # this list is refused with "Disallowed CORS headers" - a 400 the
         # browser reports only as a generic CORS failure.
         allow_headers=["Authorization", "Content-Type", "X-Request-ID", CSRF_HEADER],
+        # Content-Disposition is not a CORS-safelisted response header, so
+        # without this the portal reads null and has to invent a filename.
+        # The server names the download deliberately - from the document type,
+        # never from the name the releasing company uploaded, because those
+        # routinely contain the employee's own name. Exposing the header keeps
+        # that decision in one place instead of copying the rule into the
+        # browser, where it would drift.
+        expose_headers=["Content-Disposition"],
         max_age=600,
     )
     if settings.ALLOWED_HOSTS:
