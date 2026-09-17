@@ -32,8 +32,13 @@ from supabase import Client
 
 from app.core.config import settings
 from app.core.delivery_grant import issue_grant
-from app.core.document_crypto import DocumentCryptoError, encrypt_document
+from app.core.document_crypto import (
+    DocumentCryptoError,
+    decrypt_document,
+    encrypt_document,
+)
 from app.core.document_storage import DocumentStorageError, build_path
+from app.core.document_storage import fetch as fetch_blob
 from app.core.document_storage import remove as remove_blob
 from app.core.document_storage import store as store_blob
 from app.core.file_types import detect_document_type
@@ -47,6 +52,7 @@ from app.schemas.transfer import (
 )
 from app.services.audit_service import AuditService
 from app.services.consent_notice import permits_platform_custody
+from app.services.document_custody import REASON_COLLECTED, purge_document
 from app.services.connectors import ConnectorError, HRSystemConnector, ReleaseInstruction
 
 logger = logging.getLogger(__name__)
@@ -125,6 +131,19 @@ class DocumentCustodyUnavailableError(DocFlowError):
         "Documents cannot be accepted at the moment. This is a problem on our "
         "side, not with your file. Please try again shortly."
     )
+
+
+class DocumentNotHeldError(DocFlowError):
+    """There is nothing to collect.
+
+    Either the releasing company has not sent this document yet, or it has
+    already been collected and the bytes released. Both are the same answer to
+    the caller - "not here" - and distinguishing them would tell a receiving
+    company whether a document it cannot have once existed.
+    """
+
+    status_code = 404
+    message = "That document is not available to collect."
 
 
 class DocumentAlreadySentError(DocFlowError):
@@ -793,7 +812,11 @@ class TransferService:
             )
 
         # What the bytes are, not what they were called. See core.file_types.
-        if detect_document_type(blob) is None:
+        # Kept rather than discarded: collection needs it to serve a correct
+        # Content-Type, and re-detecting later would mean decrypting a document
+        # to answer a question already answered here.
+        media_type = detect_document_type(blob)
+        if media_type is None:
             raise UnsupportedDocumentFormatError()
 
         # The platform computes this rather than accepting a number from the
@@ -830,6 +853,7 @@ class TransferService:
                         "storage_key_wrapped": sealed.wrapped_key,
                         "storage_nonce": sealed.nonce,
                         "storage_bytes": size,
+                        "media_type": media_type,
                         "sender_checksum": checksum,
                         "sender_size_bytes": size,
                         "sent_at": now,
@@ -915,6 +939,158 @@ class TransferService:
             for r in rows
             if not r.get("storage_path") and not r.get("bytes_deleted_at")
         )
+
+    def collect_document(
+        self,
+        *,
+        transfer_id: UUID,
+        company_id: UUID,
+        document_type: str,
+        actor_id: UUID | None = None,
+        request_id: str | None = None,
+    ) -> tuple[bytes, str, dict]:
+        """Hand one held document to the receiving company.
+
+        Returns (plaintext, media_type, row). The caller is responsible for
+        releasing the bytes AFTER the response has actually been delivered -
+        see the router. Doing it here would delete the document before anyone
+        had received it, which is the one ordering that cannot be recovered
+        from without a re-upload.
+
+        The mirror image of the upload guards: the RECEIVING company, not the
+        releasing one.
+        """
+        transfer = self._get_transfer_as_party(transfer_id, company_id)
+
+        if str(company_id) != transfer["to_company_id"]:
+            logger.warning(
+                "Company %s attempted to collect from transfer %s it does not receive",
+                company_id,
+                transfer_id,
+            )
+            raise NotATransferPartyError(
+                "Only the receiving company can collect documents for this transfer."
+            )
+
+        if transfer["status"] != "in_progress":
+            raise TransferStateError(
+                f"Documents can only be collected while a transfer is in "
+                f"progress (this one is '{transfer['status']}')."
+            )
+
+        # A company with an endpoint is delivered to there. Collection exists
+        # for the one that has nowhere to receive.
+        if (transfer.get("metadata") or {}).get("delivery_endpoint"):
+            raise TransferStateError(
+                "This transfer delivers to your own endpoint, so documents are "
+                "not collected through DocFlow."
+            )
+
+        # Consent still gates reading, not only writing. A withdrawal between
+        # upload and collection must stop the document being handed over, and
+        # the bytes are released by that withdrawal anyway - this refuses before
+        # discovering that.
+        grant = self._get_active_grant(transfer_id)
+        if grant is None:
+            raise ConsentRequiredError(
+                "This transfer has no active employee consent."
+            )
+        if document_type not in set(grant.get("scope_documents") or []):
+            logger.error(
+                "Collection of unauthorised document type for transfer %s", transfer_id
+            )
+            raise DocumentScopeError()
+
+        row = self._get_document_row(transfer_id, document_type)
+        if not row.get("storage_path") or row.get("bytes_deleted_at"):
+            raise DocumentNotHeldError()
+
+        try:
+            ciphertext = fetch_blob(row["storage_path"])
+        except DocumentStorageError as exc:
+            logger.error(
+                "Cannot fetch document for transfer %s: %s", transfer_id, exc
+            )
+            raise DocumentCustodyUnavailableError() from exc
+
+        try:
+            plaintext = decrypt_document(
+                ciphertext,
+                wrapped_key=row["storage_key_wrapped"],
+                nonce=row["storage_nonce"],
+                transfer_id=str(transfer_id),
+                document_type=document_type,
+            )
+        except DocumentCryptoError as exc:
+            # Includes the case where the ciphertext no longer authenticates
+            # against this row. That is not a caller error and must not be
+            # reported as a missing document: something is wrong with our
+            # storage, and a human should see it.
+            logger.error(
+                "Cannot decrypt document for transfer %s: %s", transfer_id, exc
+            )
+            raise DocumentCustodyUnavailableError() from exc
+
+        self._audit.record(
+            actor_type="api_client",
+            actor_id=actor_id,
+            action="transfer.document_collected",
+            entity_type="transfer_document",
+            entity_id=str(row["id"]),
+            company_id=company_id,
+            transfer_id=transfer_id,
+            request_id=request_id,
+            metadata={
+                "document_type": document_type,
+                "size_bytes": row.get("storage_bytes"),
+            },
+        )
+
+        logger.info(
+            "Document %s collected for transfer %s", document_type, transfer_id
+        )
+        return plaintext, row.get("media_type") or "application/octet-stream", row
+
+    def release_collected_document(
+        self,
+        *,
+        transfer_id: UUID,
+        company_id: UUID,
+        row: dict,
+        actor_id: UUID | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        """Delete the bytes once the receiving company has them.
+
+        Called after the response is delivered, never before. Notice v2.0.0
+        promises deletion "as soon as {to_company} has received them", and this
+        is the sentence being kept.
+
+        Never raises. A document that was successfully handed over must not be
+        reported as a failed download because the cleanup stumbled; the
+        retention sweep will find anything left behind, and it applies the same
+        cap either way.
+        """
+        try:
+            purge_document(
+                self._db,
+                self._audit,
+                row=row,
+                transfer_id=transfer_id,
+                reason=REASON_COLLECTED,
+                company_id=company_id,
+                actor_type="api_client",
+                actor_id=actor_id,
+                request_id=request_id,
+                mark_collected=True,
+            )
+        except Exception:
+            logger.exception(
+                "Document %s was collected but its bytes could not be released "
+                "for transfer %s; the retention sweep will remove them",
+                row.get("document_type"),
+                transfer_id,
+            )
 
     def record_receipts(
         self,

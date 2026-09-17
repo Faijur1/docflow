@@ -10,7 +10,8 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Path, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Path, Query, Request, Response, UploadFile, status
+from starlette.background import BackgroundTask
 
 from app.api.deps import (
     CurrentCompany,
@@ -297,6 +298,79 @@ def upload_document(
         request_id=_request_id(request),
     )
     return DocumentUploadResponse(**result)
+
+
+@router.get(
+    "/{transfer_id}/documents/{document_type}",
+    summary="Collect one document held for this transfer",
+    response_class=Response,
+    dependencies=[Depends(limit_transfer_read), Depends(require_verified_company)],
+)
+def collect_document(
+    transfer_id: UUID,
+    document_type: Annotated[DocumentType, Path()],
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
+    service: TransferDep,
+) -> Response:
+    """Download one document the platform is holding, for the receiving company.
+
+    THE BYTES ARE DELETED AFTER THIS RESPONDS, NOT BEFORE
+    -----------------------------------------------------
+    Consent notice v2.0.0 promises the employee that documents passing through
+    DocFlow are deleted "as soon as {to_company} has received them", so the
+    release is attached as a background task: Starlette runs it once the
+    response has been handed over, never while it is still being built.
+
+    Deleting inside the handler would destroy the document before anyone
+    received it - the one ordering here that cannot be recovered from except by
+    asking the releasing company to upload it again.
+
+    The honest caveat: a task that runs after the response is dispatched is not
+    the same as proof the client stored the file. A connection dropped at the
+    last moment could still release the bytes. That is why the failure mode is
+    re-upload rather than loss, and why this is preferred over leaving documents
+    to sit until the retention cap - "within seven days" is a weaker promise
+    than the one actually made.
+    """
+    plaintext, media_type, row = service.collect_document(
+        transfer_id=transfer_id,
+        company_id=context.company_id,
+        document_type=document_type,
+        actor_id=context.actor_id,
+        request_id=_request_id(request),
+    )
+
+    return Response(
+        content=plaintext,
+        media_type=media_type,
+        headers={
+            # A filename built from the document type, never from whatever the
+            # releasing company called the file: that name routinely contains
+            # the employee's own name, and it is not ours to pass on.
+            "Content-Disposition": (
+                f'attachment; filename="{document_type}{_extension(media_type)}"'
+            ),
+            # This response IS the document. Nothing may keep a copy.
+            "Cache-Control": "no-store",
+        },
+        background=BackgroundTask(
+            service.release_collected_document,
+            transfer_id=transfer_id,
+            company_id=context.company_id,
+            row=row,
+            actor_id=context.actor_id,
+            request_id=_request_id(request),
+        ),
+    )
+
+
+def _extension(media_type: str) -> str:
+    return {
+        "application/pdf": ".pdf",
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+    }.get(media_type, "")
 
 
 @router.post(

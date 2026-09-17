@@ -14,6 +14,7 @@ the same service the endpoint uses.
 
 USAGE
     python -m app.jobs.create_api_key "Company Legal Name" [--days N]
+    python -m app.jobs.create_api_key --id <uuid> [--days N]
 
 The plaintext key is printed once and never persisted. If it is lost, revoke it
 and mint another; there is no recovery, by design.
@@ -33,7 +34,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Mint an API key for a company (development and onboarding)."
     )
-    parser.add_argument("company", help="The company's exact legal_name")
+    parser.add_argument(
+        "company",
+        nargs="?",
+        help="The company's exact legal_name. Omit when using --id.",
+    )
+    parser.add_argument(
+        "--id",
+        dest="company_id",
+        help="The company's id. Use this when two companies share a legal name, "
+        "which the schema permits and which is exactly the case where issuing a "
+        "credential to the wrong one would be least noticeable.",
+    )
     parser.add_argument(
         "--days",
         type=int,
@@ -48,16 +60,20 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if not args.company and not args.company_id:
+        parser.error("give a legal name or --id")
+
     db = get_service_client()
-    rows = (
-        db.table("companies")
-        .select("id,legal_name,status")
-        .eq("legal_name", args.company)
-        .execute()
-    ).data
+    query = db.table("companies").select("id,legal_name,status")
+    query = (
+        query.eq("id", args.company_id)
+        if args.company_id
+        else query.eq("legal_name", args.company)
+    )
+    rows = query.execute().data
 
     if not rows:
-        print(f"No company named {args.company!r}.")
+        print(f"No company matching {args.company_id or args.company!r}.")
         print("Names must match exactly. Registered companies:")
         for c in (
             db.table("companies").select("legal_name,status").execute()
@@ -69,9 +85,9 @@ def main() -> int:
         # Legal names are not unique in this schema, and two companies sharing
         # one is exactly the situation where issuing a credential to the wrong
         # one would be least noticeable.
-        print(f"{len(rows)} companies share that name. Disambiguate by id:")
+        print(f"{len(rows)} companies share that name. Re-run with one of:")
         for c in rows:
-            print(f"  {c['id']}  {c['status']}")
+            print(f"  --id {c['id']}   ({c['status']})")
         return 1
 
     company = rows[0]
