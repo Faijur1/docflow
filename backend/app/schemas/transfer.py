@@ -194,6 +194,26 @@ class TransferStartResponse(BaseModel):
     grant_expires_at: datetime | None = None
 
 
+class DocumentUploadResponse(BaseModel):
+    """Result of handing one document to the platform.
+
+    Carries no storage path and no key material. Those are internal bookkeeping,
+    and a company that has just uploaded a file gains nothing from being told
+    where it landed - while an interface that echoed the path would make it the
+    sort of value that ends up in a bug report.
+    """
+
+    transfer_id: UUID
+    document_type: DocumentType
+    status: str
+    sender_checksum: str
+    size_bytes: int
+    uploaded_at: datetime
+    # What remains before the transfer can complete, so the interface does not
+    # have to re-fetch the whole transfer to update one screen.
+    awaiting_upload: list[DocumentType]
+
+
 class DocumentReceiptInput(BaseModel):
     """One party's report of a single document having moved."""
 

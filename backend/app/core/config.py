@@ -97,12 +97,18 @@ class Settings(BaseSettings):
     # Largest document the platform will accept into custody, in bytes.
     #
     # Lower than the 100 MB the checksum columns permit, and deliberately so:
-    # those describe a file someone else is storing, this one streams through a
+    # those describe a file someone else is storing, this one passes through a
     # small instance and rests in a free-tier bucket. A smaller ceiling is also
-    # what makes the simple architecture safe - the API can stream, hash and
-    # encrypt in one pass instead of handing the browser a direct-to-storage URL
-    # it could only fill with plaintext.
-    UPLOAD_MAX_BYTES: int = Field(default=26214400, ge=1048576, le=104857600)
+    # what makes the simple architecture safe - the API can hash and encrypt in
+    # one pass instead of handing the browser a direct-to-storage URL it could
+    # only fill with plaintext.
+    #
+    # The 0014 CHECK constraint permits up to 25 MB and is the outer bound; this
+    # is the operational limit and is the one an uploader meets.
+    UPLOAD_MAX_BYTES: int = Field(default=10485760, ge=1048576, le=26214400)
+    # Private bucket holding encrypted document blobs in transit. Created on
+    # first use; never public, and never handed to a browser as a URL.
+    DOCUMENT_BUCKET: str = "documents"
     # Base64 of 32 random bytes; wraps the per-file data keys. Generate with
     # app.core.document_crypto.generate_master_key(). Absent means document
     # custody is unavailable, and uploads fail with a message naming this
@@ -313,6 +319,56 @@ class Settings(BaseSettings):
                 "receive or send mail. Use an address on a domain you have "
                 "verified with your email provider."
             )
+
+    @model_validator(mode="after")
+    def _validate_document_custody(self) -> "Settings":
+        """Check the document master key at boot rather than at first upload.
+
+        Two separate failures, both of which used to surface as a bare 500 on
+        the first upload a real company attempted:
+
+        A missing key in production. Uploads are not an optional extra - they
+        are the only route a receiving company without an integration has, so a
+        deployment without a key has a core path that fails every time while the
+        service reports itself healthy. That is the same shape as the sender-
+        address fault, and gets the same treatment.
+
+        A malformed key in any environment. A truncated or mistyped value cannot
+        be detected by reading it; it only fails when something tries to encrypt
+        with it. Validating the shape here means a bad paste is a boot error
+        naming the setting, rather than a 500 a week later.
+
+        The base64 check is inline rather than imported from document_crypto,
+        because that module reads this configuration - importing it here would
+        be a cycle.
+        """
+        raw = self.DOCUMENT_ENCRYPTION_KEY
+
+        if self.ENVIRONMENT == "production" and not raw:
+            raise ValueError(
+                "DOCUMENT_ENCRYPTION_KEY must be set in production. Without it "
+                "every document upload fails, and the browser upload path is "
+                "the only way a receiving company without its own integration "
+                "can be sent anything."
+            )
+
+        if raw:
+            import base64
+
+            try:
+                decoded = base64.b64decode(raw, validate=True)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    "DOCUMENT_ENCRYPTION_KEY is not valid base64."
+                ) from exc
+            if len(decoded) != 32:
+                raise ValueError(
+                    f"DOCUMENT_ENCRYPTION_KEY must decode to 32 bytes, got "
+                    f"{len(decoded)}. Generate one with "
+                    "app.core.document_crypto.generate_master_key()."
+                )
+
+        return self
 
     @model_validator(mode="after")
     def _validate_production_origins(self) -> "Settings":

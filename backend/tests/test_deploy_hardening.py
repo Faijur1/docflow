@@ -12,6 +12,8 @@ makes local work painful gets disabled, and then protects nothing.
 
 from __future__ import annotations
 
+import base64
+
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -41,6 +43,10 @@ PRODUCTION = dict(
     # Not a reserved TLD: the sender guard refuses those, and this fixture is
     # meant to be a configuration that SHOULD start.
     EMAIL_FROM="noreply@docflow-mail.co",
+    # Obviously fake, correctly shaped: base64 of 32 bytes. Deterministic so a
+    # failure is never about which key was generated, and transparently not a
+    # real key so it cannot be mistaken for one.
+    DOCUMENT_ENCRYPTION_KEY=base64.b64encode(b"0" * 32).decode(),
     ALLOWED_HOSTS=["api.docflow.example"],
     BACKEND_CORS_ORIGINS=["https://portal.docflow.example"],
 )
@@ -249,3 +255,55 @@ def test_the_guard_only_applies_to_the_resend_provider() -> None:
     """Production requires resend anyway, but the check should not fire early."""
     dev_like = Settings(**{**BASE, "EMAIL_FROM": "onboarding@resend.dev"})
     assert dev_like.EMAIL_FROM == "onboarding@resend.dev"
+
+
+# -----------------------------------------------------------------------------
+# The document master key
+# -----------------------------------------------------------------------------
+# Found the hard way: a live upload returned 500 because the key was absent.
+# Every validation had passed - right company, right consent, valid PDF - and
+# the request died at the encryption step with a message that named the missing
+# setting and went only to the server log.
+
+
+def test_production_requires_the_document_key() -> None:
+    """Uploads are not an optional extra.
+
+    They are the only route to a receiving company with no integration, so a
+    deployment without a key has a core path that fails every time while the
+    service reports itself healthy.
+    """
+    with pytest.raises(ValidationError) as refused:
+        Settings(**{**PRODUCTION, "DOCUMENT_ENCRYPTION_KEY": None})
+    assert "DOCUMENT_ENCRYPTION_KEY" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "not base64!!",
+        base64.b64encode(b"short").decode(),        # 5 bytes
+        base64.b64encode(b"0" * 31).decode(),       # one byte short
+        base64.b64encode(b"0" * 64).decode(),       # twice as long
+    ],
+)
+def test_a_malformed_key_is_refused_in_any_environment(key) -> None:
+    """A mistyped or truncated key cannot be spotted by reading it.
+
+    It fails only when something tries to encrypt, which is a week later and in
+    front of a customer. Checking the shape at boot turns a bad paste into a
+    startup error naming the setting.
+    """
+    with pytest.raises(ValidationError):
+        Settings(**{**BASE, "DOCUMENT_ENCRYPTION_KEY": key})
+
+
+def test_development_does_not_require_a_document_key() -> None:
+    """Absent means uploads are unavailable, which is fine locally."""
+    settings = Settings(**BASE)
+    assert settings.DOCUMENT_ENCRYPTION_KEY is None
+
+
+def test_a_well_formed_key_is_accepted() -> None:
+    key = base64.b64encode(b"1" * 32).decode()
+    assert Settings(**{**BASE, "DOCUMENT_ENCRYPTION_KEY": key}).DOCUMENT_ENCRYPTION_KEY == key

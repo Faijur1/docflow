@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, File, Path, Query, Request, UploadFile, status
 
 from app.api.deps import (
     CurrentCompany,
@@ -21,8 +21,11 @@ from app.api.deps import (
     require_verified_company,
 )
 from app.core.config import settings
+from app.core.file_types import ACCEPTED_DESCRIPTION
+from app.schemas.consent import DocumentType
 from app.schemas.transfer import (
     CompanyDirectoryEntry,
+    DocumentUploadResponse,
     DocumentReceiptBatch,
     TransferCreateRequest,
     TransferFailRequest,
@@ -32,7 +35,7 @@ from app.schemas.transfer import (
 )
 from app.services.audit_service import AuditService
 from app.services.connectors import HRSystemConnector, get_connector
-from app.services.transfer_service import TransferService
+from app.services.transfer_service import DocumentTooLargeError, TransferService
 
 # NOTE ON `def` RATHER THAN `async def`
 # ------------------------------------
@@ -230,6 +233,70 @@ def start_transfer(
             request_id=_request_id(request),
         )
     )
+
+
+def _read_capped(upload: UploadFile) -> bytes:
+    """Read an upload, refusing to buffer more than the configured ceiling.
+
+    Read in chunks rather than with .read(): a single read of an oversized body
+    puts the whole thing in memory before anything can object, which on a small
+    instance is the failure the limit exists to prevent. One chunk past the
+    limit is enough to decide, so that is where it stops.
+
+    Starlette spools large uploads to a temporary file, and the file object is
+    what a `def` handler can read without awaiting.
+    """
+    limit = settings.UPLOAD_MAX_BYTES
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = upload.file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise DocumentTooLargeError(
+                f"That document exceeds the {limit} byte limit."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@router.post(
+    "/{transfer_id}/documents/{document_type}",
+    response_model=DocumentUploadResponse,
+    summary="Send one approved document through DocFlow",
+    dependencies=[Depends(limit_transfer_write), Depends(require_verified_company)],
+)
+def upload_document(
+    transfer_id: UUID,
+    document_type: Annotated[DocumentType, Path()],
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    service: TransferDep,
+    file: Annotated[UploadFile, File(description=f"One {ACCEPTED_DESCRIPTION} document")],
+) -> DocumentUploadResponse:
+    """Hand one document to the platform, for a transfer with no delivery endpoint.
+
+    For the releasing company only, and only for a document the employee
+    actually approved. The platform holds the bytes encrypted until the
+    receiving company collects them, then deletes them.
+
+    The document type is a path parameter rather than a field in the body: it is
+    what the request is ABOUT, it is validated against the consent before
+    anything is read, and it cannot then disagree with the file being sent.
+    """
+    blob = _read_capped(file)
+
+    result = service.store_uploaded_document(
+        transfer_id=transfer_id,
+        company_id=context.company_id,
+        document_type=document_type,
+        blob=blob,
+        actor_id=context.actor_id,
+        request_id=_request_id(request),
+    )
+    return DocumentUploadResponse(**result)
 
 
 @router.post(

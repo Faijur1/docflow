@@ -1,0 +1,114 @@
+"""Mint an API key for a company, from the command line.
+
+WHY THIS EXISTS
+---------------
+Keys can be created through POST /api/v1/auth/keys, but that endpoint needs a
+credential to call it - and the portal has no key-management screen yet. So the
+first key for a company has nowhere to come from, which is a problem for
+integration testing and for onboarding a real customer's HR system.
+
+Deliberately not a database insert. A key is stored as an Argon2id digest with a
+non-secret prefix, and hand-writing that row is how a key ends up stored in a
+form that cannot authenticate, or worse, stored in plaintext. This goes through
+the same service the endpoint uses.
+
+USAGE
+    python -m app.jobs.create_api_key "Company Legal Name" [--days N]
+
+The plaintext key is printed once and never persisted. If it is lost, revoke it
+and mint another; there is no recovery, by design.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from app.db.session import get_service_client
+from app.schemas.auth import ApiKeyCreateRequest
+from app.services.auth_service import AuthService
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Mint an API key for a company (development and onboarding)."
+    )
+    parser.add_argument("company", help="The company's exact legal_name")
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=7,
+        help="Lifetime in days. Short by default: a test key that never expires "
+        "is a permanent credential someone forgets about (default: 7)",
+    )
+    parser.add_argument(
+        "--name",
+        default="cli-issued key",
+        help="Label recorded against the key, for the audit trail",
+    )
+    args = parser.parse_args()
+
+    db = get_service_client()
+    rows = (
+        db.table("companies")
+        .select("id,legal_name,status")
+        .eq("legal_name", args.company)
+        .execute()
+    ).data
+
+    if not rows:
+        print(f"No company named {args.company!r}.")
+        print("Names must match exactly. Registered companies:")
+        for c in (
+            db.table("companies").select("legal_name,status").execute()
+        ).data:
+            print(f"  {c['legal_name']}  ({c['status']})")
+        return 1
+
+    if len(rows) > 1:
+        # Legal names are not unique in this schema, and two companies sharing
+        # one is exactly the situation where issuing a credential to the wrong
+        # one would be least noticeable.
+        print(f"{len(rows)} companies share that name. Disambiguate by id:")
+        for c in rows:
+            print(f"  {c['id']}  {c['status']}")
+        return 1
+
+    company = rows[0]
+
+    if company["status"] != "verified":
+        # API-key authentication refuses an unverified company, so the key would
+        # exist and never work. Saying so now beats debugging a 401 later.
+        print(
+            f"{company['legal_name']} is {company['status']}, not verified. "
+            "Authentication refuses keys belonging to an unverified company, so "
+            "this key could not be used. Approve the company first."
+        )
+        return 1
+
+    service = AuthService(db)
+    row, plaintext = service.issue_api_key(
+        company["id"],
+        ApiKeyCreateRequest(name=args.name, expires_in_days=args.days),
+    )
+
+    print("=" * 68)
+    print(f"API key for {company['legal_name']}")
+    print("=" * 68)
+    print(f"  key id   : {row['id']}")
+    print(f"  prefix   : {row['key_prefix']}")
+    print(f"  scopes   : {', '.join(row['scopes'])}")
+    print(f"  expires  : {row.get('expires_at') or 'never'}")
+    print()
+    print("  Send it as:  Authorization: Bearer <key>")
+    print()
+    print(f"  {plaintext}")
+    print()
+    print("Shown once. It is not stored and cannot be recovered - only revoked")
+    print("and replaced. It can act for this company on real employee data, so")
+    print("keep it out of commits, tickets and screenshots.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -22,6 +22,7 @@ employee_ref_id.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -31,6 +32,11 @@ from supabase import Client
 
 from app.core.config import settings
 from app.core.delivery_grant import issue_grant
+from app.core.document_crypto import DocumentCryptoError, encrypt_document
+from app.core.document_storage import DocumentStorageError, build_path
+from app.core.document_storage import remove as remove_blob
+from app.core.document_storage import store as store_blob
+from app.core.file_types import detect_document_type
 from app.core.exceptions import ConsentRequiredError, DocFlowError, NotFoundError
 from app.core.hashing import email_blind_index, phone_blind_index
 from app.core.url_safety import UnsafeUrlError, resolve_safe_url
@@ -40,6 +46,7 @@ from app.schemas.transfer import (
     TransferCreateRequest,
 )
 from app.services.audit_service import AuditService
+from app.services.consent_notice import permits_platform_custody
 from app.services.connectors import ConnectorError, HRSystemConnector, ReleaseInstruction
 
 logger = logging.getLogger(__name__)
@@ -70,6 +77,61 @@ class CompanyNotEligibleError(DocFlowError):
 class DocumentScopeError(DocFlowError):
     status_code = 400
     message = "That document is not covered by the employee's consent."
+
+
+class DocumentCustodyNotPermittedError(DocFlowError):
+    """The employee's consent predates the platform holding document bytes.
+
+    Notice v1.0.0 told them "We do not store the contents of your documents",
+    and that text is snapshotted into their consent record. Uploading against
+    such a transfer would contradict what they actually agreed to, so the route
+    is closed to it permanently rather than until someone changes a setting.
+    """
+
+    status_code = 409
+    message = (
+        "This transfer's consent does not permit documents to pass through "
+        "DocFlow. The releasing company must deliver them directly."
+    )
+
+
+class UnsupportedDocumentFormatError(DocFlowError):
+    status_code = 400
+    message = "Only PDF, PNG or JPEG documents can be sent."
+
+
+class DocumentTooLargeError(DocFlowError):
+    status_code = 413
+    message = "That document is larger than this platform accepts."
+
+
+class DocumentCustodyUnavailableError(DocFlowError):
+    """The platform cannot take documents right now, and it is not the caller.
+
+    Raised when encryption or object storage fails: a missing or malformed
+    master key, an unreachable bucket, a write that did not land. All of those
+    are ours, and all of them previously arrived as "An internal error
+    occurred." - which tells a company nothing and invites them to retry with a
+    different file, or to conclude their document is the problem.
+
+    503 rather than 500 because the distinction is the useful part: the request
+    was valid and the fault is on this side. The specific cause is logged and
+    deliberately not returned - "DOCUMENT_ENCRYPTION_KEY is not set" is an
+    operator's sentence, not something to hand a customer.
+    """
+
+    status_code = 503
+    message = (
+        "Documents cannot be accepted at the moment. This is a problem on our "
+        "side, not with your file. Please try again shortly."
+    )
+
+
+class DocumentAlreadySentError(DocFlowError):
+    """A document report, once given, is final - including this one."""
+
+    status_code = 409
+    message = "That document has already been sent for this transfer."
 
 
 class TransferService:
@@ -641,6 +703,219 @@ class TransferService:
                 )
                 raise exc
 
+    def store_uploaded_document(
+        self,
+        *,
+        transfer_id: UUID,
+        company_id: UUID,
+        document_type: str,
+        blob: bytes,
+        actor_id: UUID | None = None,
+        request_id: str | None = None,
+    ) -> dict:
+        """Take one document into custody for an already-consented transfer.
+
+        Every check runs before a single byte is encrypted or stored. Refusing
+        after the object is written would leave a document held for a transfer
+        that was not entitled to it, and the retention story then depends on a
+        cleanup path rather than on never having accepted it.
+
+        The order is deliberate: who is asking, then whether the employee's
+        consent permits this at all, then whether this particular document is
+        covered, then what the bytes actually are.
+        """
+        transfer = self._get_transfer_as_party(transfer_id, company_id)
+
+        if str(company_id) != transfer["from_company_id"]:
+            logger.warning(
+                "Company %s attempted to upload for transfer %s it does not send",
+                company_id,
+                transfer_id,
+            )
+            raise NotATransferPartyError(
+                "Only the releasing company can send documents for this transfer."
+            )
+
+        if transfer["status"] != "in_progress":
+            raise TransferStateError(
+                f"Documents can only be sent for a transfer that is in progress "
+                f"(this one is '{transfer['status']}')."
+            )
+
+        # The upload route exists for a receiving company with nowhere to
+        # deliver to. If it has an endpoint, the documents go there directly and
+        # the platform stays out of the data path - which is the arrangement
+        # both companies' own consents were given against wherever possible.
+        if (transfer.get("metadata") or {}).get("delivery_endpoint"):
+            raise TransferStateError(
+                "This transfer is delivered to the receiving company's own "
+                "endpoint, so documents are not sent through DocFlow."
+            )
+
+        # THE CUSTODY GATE. What the employee was told, not what the platform
+        # can do. See consent_notice.permits_platform_custody.
+        grant = self._get_active_grant(transfer_id)
+        if grant is None:
+            raise ConsentRequiredError(
+                "This transfer has no active employee consent."
+            )
+        if not permits_platform_custody(grant.get("consent_text_version")):
+            logger.warning(
+                "Blocked upload for transfer %s: consent version %s does not "
+                "permit platform custody",
+                transfer_id,
+                grant.get("consent_text_version"),
+            )
+            raise DocumentCustodyNotPermittedError()
+
+        # Covered by the consent, not merely by the request. An employee who
+        # approved two of three documents must not have the third carried by an
+        # interface that forgot which is which.
+        if document_type not in set(grant.get("scope_documents") or []):
+            logger.error(
+                "Upload of unauthorised document type for transfer %s", transfer_id
+            )
+            raise DocumentScopeError()
+
+        row = self._get_document_row(transfer_id, document_type)
+        if row["status"] != "pending":
+            raise DocumentAlreadySentError()
+        if row.get("storage_path"):
+            raise DocumentAlreadySentError()
+
+        size = len(blob)
+        if size == 0:
+            raise UnsupportedDocumentFormatError("That file is empty.")
+        if size > settings.UPLOAD_MAX_BYTES:
+            raise DocumentTooLargeError(
+                f"That document is {size} bytes; the limit is "
+                f"{settings.UPLOAD_MAX_BYTES}."
+            )
+
+        # What the bytes are, not what they were called. See core.file_types.
+        if detect_document_type(blob) is None:
+            raise UnsupportedDocumentFormatError()
+
+        # The platform computes this rather than accepting a number from the
+        # sender: it is the only party that has seen the bytes it is storing.
+        checksum = hashlib.sha256(blob).hexdigest()
+
+        try:
+            sealed = encrypt_document(
+                blob, transfer_id=str(transfer_id), document_type=document_type
+            )
+        except DocumentCryptoError as exc:
+            # Names the setting in the log, says nothing specific to the caller.
+            logger.error("Cannot encrypt for transfer %s: %s", transfer_id, exc)
+            raise DocumentCustodyUnavailableError() from exc
+
+        path = build_path(transfer_id, document_type)
+        try:
+            store_blob(path, sealed.ciphertext)
+        except DocumentStorageError as exc:
+            logger.error("Cannot store document for transfer %s: %s", transfer_id, exc)
+            # The write may have landed partially. Nothing references this path,
+            # so remove it rather than leave an encrypted object no row knows
+            # about and no retention sweep will ever look for.
+            remove_blob(path)
+            raise DocumentCustodyUnavailableError() from exc
+
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            (
+                self._db.table("transfer_documents")
+                .update(
+                    {
+                        "storage_path": path,
+                        "storage_key_wrapped": sealed.wrapped_key,
+                        "storage_nonce": sealed.nonce,
+                        "storage_bytes": size,
+                        "sender_checksum": checksum,
+                        "sender_size_bytes": size,
+                        "sent_at": now,
+                        "uploaded_at": now,
+                        "uploaded_by": str(actor_id) if actor_id else None,
+                    }
+                )
+                .eq("id", row["id"])
+                .execute()
+            )
+        except Exception:
+            # The row did not take the blob, so nothing may reference it. Remove
+            # it rather than leave an encrypted document nobody will ever read
+            # and no retention sweep will ever find.
+            remove_blob(path)
+            raise
+
+        updated = self._get_document_row(transfer_id, document_type)
+
+        self._audit.record(
+            actor_type="api_client",
+            actor_id=actor_id,
+            action="transfer.document_uploaded",
+            entity_type="transfer_document",
+            entity_id=str(row["id"]),
+            company_id=company_id,
+            transfer_id=transfer_id,
+            request_id=request_id,
+            # Metadata only. Never the filename, never the checksum's file, and
+            # never the storage path - the last would put an object key into a
+            # record that is deliberately readable by both companies.
+            metadata={
+                "document_type": document_type,
+                "size_bytes": size,
+                "custody": "platform",
+            },
+        )
+
+        logger.info(
+            "Document %s taken into custody for transfer %s (%s bytes)",
+            document_type,
+            transfer_id,
+            size,
+        )
+
+        return {
+            "transfer_id": transfer_id,
+            "document_type": document_type,
+            # The 0009 trigger decides this from the checksums; report what the
+            # database settled on rather than what was intended.
+            "status": updated["status"],
+            "sender_checksum": checksum,
+            "size_bytes": size,
+            "uploaded_at": updated["uploaded_at"],
+            "awaiting_upload": self._awaiting_upload(transfer_id),
+        }
+
+    def _get_document_row(self, transfer_id: UUID, document_type: str) -> dict:
+        rows = (
+            self._db.table("transfer_documents")
+            .select("*")
+            .eq("transfer_id", str(transfer_id))
+            .eq("document_type", document_type)
+            .limit(1)
+            .execute()
+        ).data
+        if not rows:
+            # The rows are created from the consented scope when the transfer
+            # starts, so a missing one means this document was never authorised.
+            raise DocumentScopeError()
+        return rows[0]
+
+    def _awaiting_upload(self, transfer_id: UUID) -> list[str]:
+        """Consented documents this transfer is still waiting on."""
+        rows = (
+            self._db.table("transfer_documents")
+            .select("document_type,storage_path,bytes_deleted_at")
+            .eq("transfer_id", str(transfer_id))
+            .execute()
+        ).data
+        return sorted(
+            r["document_type"]
+            for r in rows
+            if not r.get("storage_path") and not r.get("bytes_deleted_at")
+        )
+
     def record_receipts(
         self,
         *,
@@ -971,7 +1246,11 @@ class TransferService:
         """
         rows = (
             self._db.table("consents")
-            .select("id,scope_documents,expires_at,kind")
+            # consent_text_version is part of the grant's meaning, not decoration:
+            # it decides whether this transfer's documents may pass through the
+            # platform at all. Omitting it made the custody gate read None and
+            # refuse every upload, which would have looked like a consent fault.
+            .select("id,scope_documents,expires_at,kind,consent_text_version")
             .eq("transfer_id", str(transfer_id))
             .eq("kind", "grant")
             .limit(1)
