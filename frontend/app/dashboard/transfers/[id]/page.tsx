@@ -57,6 +57,7 @@ import {
   fileReceipts,
   getTransfer,
   requestConsent,
+  collectDocument,
   startTransfer,
   uploadDocument,
   type DocumentType,
@@ -286,8 +287,8 @@ export default function TransferDetailPage() {
           <ReceiptsCard
             transfer={transfer}
             role={role}
-            onFiled={async () => {
-              setNotice("Receipt recorded.");
+            onChanged={async (message) => {
+              setNotice(message);
               await refresh();
             }}
           />
@@ -723,13 +724,23 @@ function ReceiptForm({
 function ReceiptsCard({
   transfer,
   role,
-  onFiled,
+  onChanged,
 }: {
   transfer: Transfer;
   role: Role;
-  onFiled: () => Promise<void>;
+  // Takes the message because three different actions land here now - a
+  // receipt, an upload and a collection - and "Receipt recorded." after an
+  // upload is a screen telling the user something that did not happen.
+  onChanged: (message: string) => Promise<void>;
 }) {
   const [filing, setFiling] = useState<DocumentType | null>(null);
+
+  // Documents collected in THIS session. The server releases the bytes after
+  // the response is delivered, so a refetch immediately afterwards can still
+  // report a document as held. Trusting that read would re-offer a button
+  // whose second click fails, so what this tab has already collected is
+  // remembered here and wins over the refetched value.
+  const [collected, setCollected] = useState<DocumentType[]>([]);
 
   // Matches the API, which accepts receipts while in progress and after
   // completion. The second case is not an edge case: the releasing side can
@@ -785,11 +796,33 @@ function ReceiptsCard({
                 </div>
               )}
 
+              {canCollect(transfer, role, document) &&
+                !collected.includes(document.document_type) && (
+                  <CollectControl
+                    transfer={transfer}
+                    documentType={document.document_type}
+                    onCollected={async (documentType) => {
+                      setCollected((seen) => [...seen, documentType]);
+                      await onChanged(
+                        "Document collected. It is no longer held by DocFlow.",
+                      );
+                    }}
+                  />
+                )}
+
+              {collected.includes(document.document_type) &&
+                !document.collected_at && (
+                  <p className="mt-2 text-[13px] text-ink-faint">
+                    Collected. Check your downloads folder &mdash; it is no
+                    longer held by DocFlow.
+                  </p>
+                )}
+
               {canUpload(transfer, role, document) && (
                 <UploadControl
                   transfer={transfer}
                   documentType={document.document_type}
-                  onUploaded={onFiled}
+                  onUploaded={() => onChanged("Document uploaded.")}
                 />
               )}
 
@@ -835,7 +868,7 @@ function ReceiptsCard({
                   onCancel={() => setFiling(null)}
                   onFiled={async () => {
                     setFiling(null);
-                    await onFiled();
+                    await onChanged("Receipt recorded.");
                   }}
                 />
               )}
@@ -882,6 +915,27 @@ function canUpload(
     // Already collected. Re-uploading would put a document back into custody
     // that the employee was told had been deleted.
     !document.collected_at
+  );
+}
+
+/**
+ * Whether to offer a collection for one document.
+ *
+ * The mirror of canUpload: the RECEIVING company, and only while bytes are
+ * actually held. in_custody is the whole condition - a document not yet
+ * uploaded and a document already collected both read false, which is correct,
+ * because in both cases there is nothing to hand over.
+ */
+function canCollect(
+  transfer: Transfer,
+  role: Role,
+  document: TransferDocument,
+): boolean {
+  return (
+    role === "receiving" &&
+    transfer.fulfilment === "upload" &&
+    transfer.status === "in_progress" &&
+    document.in_custody
   );
 }
 
@@ -977,6 +1031,131 @@ function UploadControl({
       )}
     </div>
   );
+}
+
+/**
+ * Collect one held document, for the receiving company.
+ *
+ * THIS IS THE DESTRUCTIVE HALF OF THE FLOW
+ * ----------------------------------------
+ * The bytes are released once the response has been delivered, so a
+ * successful download is the only chance to keep the file. If the browser
+ * discards it - a cancelled save dialog, a full disk, a closed tab mid-stream
+ * - the document is gone from DocFlow and the only recovery is asking the
+ * releasing company to upload it again.
+ *
+ * That is a deliberate trade: consent notice v2.0.0 promises the employee
+ * deletion as soon as the receiving company has the document, and "within
+ * seven days" would be a weaker promise than the one actually made. But a
+ * promise kept this precisely has to be SAID before the click, not discovered
+ * after it. Hence the confirmation step rather than a plain button.
+ */
+function CollectControl({
+  transfer,
+  documentType,
+  onCollected,
+}: {
+  transfer: Transfer;
+  documentType: DocumentType;
+  onCollected: (documentType: DocumentType) => Promise<void>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function collect() {
+    setError(null);
+    setBusy(true);
+    try {
+      const { blob, filename } = await collectDocument(transfer.id, documentType);
+      save(blob, filename);
+      setConfirming(false);
+      // Tell the parent regardless of what a refetch would say: the purge runs
+      // after the response is delivered, so the server can still report the
+      // document as held for a moment. Offering the button again on that
+      // stale read would produce a second click that fails.
+      await onCollected(documentType);
+    } catch (cause) {
+      setError(
+        cause instanceof PortalError
+          ? cause.message
+          : "The document could not be collected.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!confirming) {
+    return (
+      <div className="mt-3">
+        <Button variant="secondary" onClick={() => setConfirming(true)}>
+          Collect this document
+        </Button>
+        {error && (
+          <div className="mt-2">
+            <Notice tone="error">{error}</Notice>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-3 rounded-lg border border-line bg-canvas p-3">
+      <Notice tone="warning" title="This is the only copy">
+        Downloading this document removes it from DocFlow. We delete it as soon
+        as you have it, which is what{" "}
+        {transfer.employee?.full_name ?? "the employee"} was told would happen.
+        Save it somewhere you can find again &mdash; if the download fails, the
+        only way to get it back is to ask{" "}
+        {transfer.from_company_name ?? "the releasing company"} to send it
+        again.
+      </Notice>
+
+      <div className="mt-3 flex flex-wrap gap-2">
+        <Button onClick={collect} disabled={busy}>
+          {busy ? "Collecting..." : "Download and delete from DocFlow"}
+        </Button>
+        <Button
+          variant="secondary"
+          onClick={() => setConfirming(false)}
+          disabled={busy}
+        >
+          Cancel
+        </Button>
+      </div>
+
+      {error && (
+        <div className="mt-2">
+          <Notice tone="error">{error}</Notice>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Hand a blob to the browser as a download.
+ *
+ * The object URL is revoked straight after the click. It is a live handle to
+ * the document bytes held in this tab's memory, and leaving it alive would
+ * keep a copy of an employee's document reachable from the page for as long
+ * as the tab is open - which is exactly what the rest of this flow works to
+ * avoid.
+ */
+function save(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 function ReceiptState({ status }: { status: string }) {

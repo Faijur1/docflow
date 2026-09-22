@@ -90,6 +90,21 @@ def register_exception_handlers(app: FastAPI) -> None:
             {"field": ".".join(str(p) for p in err["loc"][1:]), "reason": err["msg"]}
             for err in exc.errors()
         ]
+        # Logged because a 422 previously left NO server-side trace at all:
+        # asking "what did the logs say" about a rejected request had no
+        # answer, and the interface only showed "Invalid request payload."
+        #
+        # Fields and reasons only. The submitted values are not logged and
+        # must not be - this is a path that carries employee names, emails and
+        # phone numbers, and a rejected request is no less personal than an
+        # accepted one.
+        logger.info(
+            "Rejected %s %s: %s",
+            request.method,
+            request.url.path,
+            "; ".join(f"{d['field']}: {d['reason']}" for d in details) or "no detail",
+            extra={"request_id": request_id},
+        )
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             content={

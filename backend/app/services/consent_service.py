@@ -456,7 +456,27 @@ class ConsentService:
         DPDP s.6(6) requires withdrawal to be as easy as granting, so this uses
         the same token-plus-OTP machinery and no extra hurdles.
         """
-        transfer = self._get_transfer(transfer_id)
+        # EVERY REFUSAL BELOW IS LOGGED.
+        #
+        # The caller is told the same thing whichever one fires, and the portal
+        # reports it identically to success - deliberately, because anything
+        # else turns this form into an oracle for probing which references
+        # exist and which address belongs to them.
+        #
+        # But that neutrality is owed to the CALLER, not to the operator. With
+        # nothing recorded, a withdrawal that was attempted and refused is
+        # indistinguishable from one that was never attempted, so "did someone
+        # try to withdraw?" has no answer - and for a right the DPDP requires
+        # to be as easy as granting, that is the question most worth being able
+        # to answer. Reasons only; no address, no token, no link.
+        try:
+            transfer = self._get_transfer(transfer_id)
+        except NotFoundError:
+            logger.info(
+                "Withdrawal refused: no transfer %s", transfer_id
+            )
+            raise
+
         employee = self._get_employee(transfer["employee_ref_id"])
 
         # Match on the blind index, never on the plaintext address.
@@ -464,12 +484,20 @@ class ConsentService:
             # Same error as an unknown transfer: a mismatch must not reveal
             # whether the transfer exists or which address it belongs to.
             logger.info(
-                "Withdrawal request with non-matching email for transfer %s",
+                "Withdrawal refused: email does not match transfer %s",
                 transfer_id,
             )
             raise NotFoundError("No matching consent was found.")
 
         if not self._has_active_consent(transfer_id):
+            # Reached by asking to withdraw something never granted, or already
+            # withdrawn. Worth recording either way: the second is someone
+            # trying twice, which is a sign the first withdrawal did not look
+            # like it worked.
+            logger.info(
+                "Withdrawal refused: no active consent on transfer %s",
+                transfer_id,
+            )
             raise ConsentRequiredError("There is no active consent to withdraw.")
 
         self._invalidate_live_tokens(

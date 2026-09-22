@@ -857,6 +857,57 @@ def test_withdrawal_requires_an_active_consent(service: ConsentService) -> None:
         )
 
 
+def test_every_withdrawal_refusal_leaves_a_trace(
+    service: ConsentService, notifier: CapturingNotifier, caplog
+) -> None:
+    """The caller is told nothing. The operator must still be able to tell.
+
+    All three refusals answer the caller identically, and the portal reports
+    them the same way it reports success - otherwise the form becomes an
+    oracle for probing which references exist and whose address is on them.
+
+    That neutrality is owed to the caller, not to the operator. Without a
+    server-side record, an attempted-and-refused withdrawal is indistinguish-
+    able from one that never happened, and "did someone try to withdraw?" has
+    no answer at all. For a right the DPDP requires to be as easy as granting,
+    that is the question most worth being able to answer.
+    """
+    import logging
+
+    from app.core.exceptions import ConsentRequiredError, NotFoundError
+
+    unknown = uuid.uuid4()
+    with caplog.at_level(logging.INFO):
+        # 1. No such transfer.
+        with pytest.raises(NotFoundError):
+            service.create_withdrawal_request(
+                transfer_id=unknown, email=EMPLOYEE_EMAIL
+            )
+
+        # 2. Nothing granted yet.
+        with pytest.raises(ConsentRequiredError):
+            service.create_withdrawal_request(
+                transfer_id=uuid.UUID(TRANSFER), email=EMPLOYEE_EMAIL
+            )
+
+        # 3. Wrong address.
+        _grant(service, notifier)
+        with pytest.raises(NotFoundError):
+            service.create_withdrawal_request(
+                transfer_id=uuid.UUID(TRANSFER), email="attacker@evil.example"
+            )
+
+    logged = chr(10).join(r.getMessage() for r in caplog.records)
+    assert "no transfer" in logged
+    assert "no active consent" in logged
+    assert "email does not match" in logged
+
+    # The reason is recorded; the person is not. An address in a log is the
+    # same personal data the rest of this service takes care never to write.
+    assert "attacker@evil.example" not in logged
+    assert EMPLOYEE_EMAIL not in logged
+
+
 def test_withdrawal_cancels_a_consented_transfer(
     service: ConsentService, notifier: CapturingNotifier, db: StubClient
 ) -> None:

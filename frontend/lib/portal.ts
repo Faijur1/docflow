@@ -89,9 +89,31 @@ async function call<T>(
  * the alternative is three copies of this that drift apart.
  */
 function errorFrom(body: unknown, status: number): PortalError {
-  const message =
-    (body as { error?: { message?: string } } | null)?.error?.message ??
-    "Something went wrong.";
+  const error = (body as {
+    error?: { message?: string; details?: { field?: string; reason?: string }[] };
+  } | null)?.error;
+
+  const message = error?.message ?? "Something went wrong.";
+
+  // A 422 names the field and the reason, and dropping them left the user
+  // with "Invalid request payload." and no way to tell WHICH field. The API
+  // deliberately returns reasons but never the submitted values, so this is
+  // safe to show: it is the difference between an unactionable error and one
+  // that says the phone number needs a country code.
+  const details = error?.details;
+  if (details?.length) {
+    const reasons = details
+      .map((detail) =>
+        detail.reason
+          ? // Pydantic prefixes these; the user does not need the machinery.
+            detail.reason.replace(/^Value error,\s*/, "")
+          : null,
+      )
+      .filter((reason): reason is string => Boolean(reason));
+
+    if (reasons.length) return new PortalError(reasons.join(" "), status);
+  }
+
   return new PortalError(message, status);
 }
 
@@ -534,6 +556,20 @@ export function cancelTransfer(transferId: string): Promise<Transfer> {
 // What they keep from call() is everything that matters for auth: the session
 // cookie, the CSRF header, and one error shape.
 
+/**
+ * The document endpoint's URL.
+ *
+ * Built in one place because these two transports do not go through call(),
+ * which is where every other request picks up the /api/v1 prefix. Writing the
+ * path by hand in each of them is how one of them ends up missing it - which
+ * is exactly what happened: the prefix was omitted, the browser requested a
+ * path matching no route, and the interface showed Starlette's bare "Not
+ * Found" on an endpoint that was working perfectly.
+ */
+function documentPath(transferId: string, documentType: DocumentType): string {
+  return `${API_BASE}/api/v1/transfers/${transferId}/documents/${documentType}`;
+}
+
 export interface DocumentUpload {
   transfer_id: string;
   document_type: DocumentType;
@@ -565,7 +601,7 @@ export async function uploadDocument(
   let response: Response;
   try {
     response = await fetch(
-      `${API_BASE}/transfers/${transferId}/documents/${documentType}`,
+      documentPath(transferId, documentType),
       {
         method: "POST",
         body: form,
@@ -610,7 +646,7 @@ export async function collectDocument(
   let response: Response;
   try {
     response = await fetch(
-      `${API_BASE}/transfers/${transferId}/documents/${documentType}`,
+      documentPath(transferId, documentType),
       {
         method: "GET",
         headers: { [CSRF_HEADER]: CSRF_VALUE },
