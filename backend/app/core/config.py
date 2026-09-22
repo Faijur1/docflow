@@ -20,6 +20,15 @@ _UNVERIFIABLE_SENDER_DOMAINS = frozenset({"resend.dev"})
 # Reserved by RFC 2606 / RFC 6761 precisely so that they resolve to nothing.
 _RESERVED_SENDER_TLDS = frozenset({"test", "example", "invalid", "localhost"})
 
+# Substrings that mark a value as copied from .env.example rather than
+# generated. Matched case-insensitively against every long-lived secret.
+#
+# Hyphenated forms only, plus "changeme". The unhyphenated "replaceme" was
+# tried and removed: it is a substring of "replacement", so a real secret that
+# happened to contain that word was refused as a placeholder. A guard that
+# rejects valid values teaches people to work around it.
+_PLACEHOLDER_MARKERS = frozenset({"replace-me", "change-me", "changeme"})
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -146,6 +155,15 @@ class Settings(BaseSettings):
     # below refuses to let it stay off in production.
     COOKIE_SECURE: bool = False
     # Set when the API and the portal are on different subdomains of one site.
+    # Empty unless the portal and API sit on different subdomains of one
+    # registrable domain, in which case this is the shared parent
+    # (".example.com"). Deliberately NOT guarded at startup: the right value
+    # depends on a topology the process cannot observe, and a guess would be
+    # worse than the documented default. See .env.example for the cases.
+    #
+    # Wrong values fail silently - sign-in succeeds, the browser discards the
+    # cookie, and every later request is anonymous, which reads as sessions
+    # expiring instantly rather than as misconfiguration.
     COOKIE_DOMAIN: str | None = None
     # Failed sign-ins before an account is temporarily locked.
     LOGIN_MAX_ATTEMPTS: int = Field(default=8, ge=3, le=20)
@@ -424,6 +442,134 @@ class Settings(BaseSettings):
                 )
 
         return self
+
+    @model_validator(mode="after")
+    def _validate_secret_material(self) -> "Settings":
+        """Refuse placeholders and reuse, in EVERY environment.
+
+        WHY NOT PRODUCTION-ONLY
+        -----------------------
+        Every other guard here asks whether a development default would be
+        wrong in production. These two are wrong everywhere, and they are the
+        only checks in this file that a length requirement actively hides.
+
+        `.env.example` ships each of these as 'replace-me-with-...', which is
+        over 32 characters - so a deployment that copied the example and filled
+        in only the database credentials would start, sign sessions with a value
+        published in the repository, and report itself healthy. That is worse
+        than leaving the variable unset, because unset fails loudly and this
+        does not.
+
+        Reuse is the same shape. The comment on SWEEP_TRIGGER_TOKEN says it is
+        "distinct from SECRET_KEY so..." - an intent stated in prose and
+        enforced nowhere. One value across SECRET_KEY, BLIND_INDEX_PEPPER and
+        OTP_PEPPER means one disclosure breaks session signing AND the blind
+        index over every employee email address, and the blind index is what
+        stops the database revealing who is in it.
+        """
+        secrets_by_name = {
+            "SECRET_KEY": self.SECRET_KEY,
+            "BLIND_INDEX_PEPPER": self.BLIND_INDEX_PEPPER,
+            "OTP_PEPPER": self.OTP_PEPPER,
+            "SWEEP_TRIGGER_TOKEN": self.SWEEP_TRIGGER_TOKEN,
+            "AUDIT_OVERSIGHT_TOKEN": self.AUDIT_OVERSIGHT_TOKEN,
+        }
+
+        for name, value in secrets_by_name.items():
+            lowered = value.lower()
+            if any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
+                raise ValueError(
+                    f"{name} still contains a placeholder value. It is long "
+                    "enough to pass the length check and is published in "
+                    ".env.example, so it is public. Generate a real value, "
+                    "e.g. `python -c \"import secrets; "
+                    'print(secrets.token_urlsafe(48))"`.'
+                )
+
+        seen: dict[str, str] = {}
+        for name, value in secrets_by_name.items():
+            if value in seen:
+                raise ValueError(
+                    f"{name} has the same value as {seen[value]}. These must "
+                    "differ: sharing one means a single disclosure breaks "
+                    "everything derived from it, and the blind index over "
+                    "employee emails is one of those things."
+                )
+            seen[value] = name
+
+        return self
+
+    @model_validator(mode="after")
+    def _validate_production_deployment(self) -> "Settings":
+        """Settings whose development default is silently wrong in production.
+
+        Each of these boots cleanly, reports healthy, and breaks something that
+        only somebody else ever sees - which is why none of them was found by
+        using the product.
+        """
+        if self.ENVIRONMENT != "production":
+            return self
+
+        # These two URLs are sent to an EMPLOYEE, in an email. Nothing the
+        # operator clicks reveals that they point at a developer's laptop: the
+        # request succeeds, the mail is delivered, and the recipient is the
+        # only one who sees a dead link. Consent gates every transfer, and
+        # password reset is the only way back into a locked account.
+        self._require_reachable_url("CONSENT_PORTAL_URL", self.CONSENT_PORTAL_URL)
+        self._require_reachable_url("PASSWORD_RESET_URL", self.PASSWORD_RESET_URL)
+
+        # Both values are dangerous in the wrong place, so neither default is
+        # safe to inherit. Behind a proxy, leaving it false collapses every
+        # anonymous rate limit into a single bucket keyed on the proxy's own
+        # address - one attacker then locks out every user. Directly exposed,
+        # setting it true lets any client spoof X-Forwarded-For and reset its
+        # own budget at will. There is no correct guess, so require a choice.
+        if "TRUST_PROXY_HEADERS" not in self.model_fields_set:
+            raise ValueError(
+                "TRUST_PROXY_HEADERS must be set explicitly in production. "
+                "Set it to true when running behind a proxy that overwrites "
+                "X-Forwarded-For (Render does), and false when the service is "
+                "directly exposed. Both values are wrong in the other place, "
+                "so there is no safe default to inherit."
+            )
+
+        if self.API_KEY_ENVIRONMENT != "live":
+            # The prefix is how someone triages a leaked key. A production key
+            # labelled dfk_test_ invites the conclusion that it does not matter.
+            raise ValueError(
+                "API_KEY_ENVIRONMENT must be 'live' in production; keys would "
+                "otherwise be minted with a 'dfk_test_' prefix, which is what "
+                "people read to decide whether a leaked key is serious."
+            )
+
+        if self.HSTS_MAX_AGE_SECONDS == 0:
+            # Zero is a valid header value that tells browsers to forget the
+            # policy, so the header is present and the protection is not.
+            raise ValueError(
+                "HSTS_MAX_AGE_SECONDS is 0 in production, which instructs "
+                "browsers to stop enforcing HTTPS. The header would still be "
+                "sent, so this looks configured while doing the opposite."
+            )
+
+        return self
+
+    @staticmethod
+    def _require_reachable_url(name: str, value: str) -> None:
+        """A URL that must work from someone else's machine."""
+        if not value.startswith("https://"):
+            raise ValueError(
+                f"{name} must be an https:// URL in production (got {value!r}). "
+                "It is sent to an employee by email; http means their link is "
+                "either refused or carries a single-use token in the clear."
+            )
+
+        host = value.removeprefix("https://").split("/")[0].split(":")[0].lower()
+        if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"}:
+            raise ValueError(
+                f"{name} points at {host!r}, which in production means every "
+                "recipient is sent a link to their own machine. Nothing fails "
+                "on our side - the mail is delivered and the link is dead."
+            )
 
     @property
     def is_production(self) -> bool:

@@ -49,6 +49,13 @@ PRODUCTION = dict(
     DOCUMENT_ENCRYPTION_KEY=base64.b64encode(b"0" * 32).decode(),
     ALLOWED_HOSTS=["api.docflow.example"],
     BACKEND_CORS_ORIGINS=["https://portal.docflow.example"],
+    # Sent to employees by email, so production refuses loopback and http.
+    CONSENT_PORTAL_URL="https://portal.docflow.example/consent",
+    PASSWORD_RESET_URL="https://portal.docflow.example/reset-password",
+    # No safe default: wrong either way in the wrong place, so production
+    # requires an explicit choice rather than inheriting one.
+    TRUST_PROXY_HEADERS=True,
+    API_KEY_ENVIRONMENT="live",
 )
 
 
@@ -307,3 +314,162 @@ def test_development_does_not_require_a_document_key() -> None:
 def test_a_well_formed_key_is_accepted() -> None:
     key = base64.b64encode(b"1" * 32).decode()
     assert Settings(**{**BASE, "DOCUMENT_ENCRYPTION_KEY": key}).DOCUMENT_ENCRYPTION_KEY == key
+
+
+# -----------------------------------------------------------------------------
+# Secret material: placeholders and reuse
+# -----------------------------------------------------------------------------
+
+
+SECRET_NAMES = (
+    "SECRET_KEY",
+    "BLIND_INDEX_PEPPER",
+    "OTP_PEPPER",
+    "SWEEP_TRIGGER_TOKEN",
+    "AUDIT_OVERSIGHT_TOKEN",
+)
+
+
+@pytest.mark.parametrize("name", SECRET_NAMES)
+def test_a_placeholder_secret_is_refused_everywhere(name: str) -> None:
+    """The failure the length check hides.
+
+    .env.example ships every one of these as 'replace-me-with-...', which is
+    comfortably over 32 characters. Before this guard, a deployment that copied
+    the example and filled in only the database credentials would start, sign
+    sessions with a value published in the repository, and look healthy.
+
+    Not production-only. A placeholder is never a real secret, and a staging
+    system signing with a public key is a staging system anyone can forge a
+    session on.
+    """
+    with pytest.raises(ValidationError) as caught:
+        Settings(**{**BASE, name: "replace-me-with-a-long-random-value-here"})
+
+    assert name in str(caught.value)
+    assert "placeholder" in str(caught.value)
+
+
+def test_the_placeholder_check_is_not_fooled_by_case_or_spelling() -> None:
+    for value in (
+        "REPLACE-ME-with-a-long-random-value-xxxx",
+        "changeme-but-still-long-enough-to-pass-32",
+        "Change-Me-and-this-is-also-long-enough-xx",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(**{**BASE, "SECRET_KEY": value})
+
+
+def test_a_real_looking_secret_is_accepted() -> None:
+    """The guard must not reject values that merely look unusual."""
+    Settings(**{**BASE, "SECRET_KEY": "x7Qv-replacement-parts-inventory-key-2026"})
+
+
+@pytest.mark.parametrize("name", SECRET_NAMES[1:])
+def test_reusing_one_secret_for_another_is_refused(name: str) -> None:
+    """Prose said these were distinct; nothing enforced it.
+
+    One value across SECRET_KEY and BLIND_INDEX_PEPPER means a single
+    disclosure breaks session signing AND the blind index over every employee
+    email - and the blind index is what stops the database revealing who is
+    in it.
+    """
+    shared = "one-value-used-in-two-places-32-chars-xx"
+
+    with pytest.raises(ValidationError) as caught:
+        Settings(**{**BASE, "SECRET_KEY": shared, name: shared})
+
+    assert "same value as" in str(caught.value)
+
+
+# -----------------------------------------------------------------------------
+# URLs an employee has to reach
+# -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name", ("CONSENT_PORTAL_URL", "PASSWORD_RESET_URL")
+)
+@pytest.mark.parametrize(
+    "value",
+    (
+        "http://localhost:3000/consent",
+        "https://localhost:3000/consent",
+        "https://127.0.0.1/consent",
+        "http://portal.docflow.example/consent",
+    ),
+)
+def test_production_refuses_an_unreachable_employee_url(
+    name: str, value: str
+) -> None:
+    """These are the only URLs that nobody on our side ever clicks.
+
+    The request succeeds, the mail is delivered, and the recipient is the only
+    one who sees a dead link - so nothing about using the product reveals the
+    fault.
+    """
+    with pytest.raises(ValidationError) as caught:
+        Settings(**{**PRODUCTION, name: value})
+
+    assert name in str(caught.value)
+
+
+def test_development_keeps_its_localhost_urls() -> None:
+    """The defaults are correct for a developer and must stay usable."""
+    dev = Settings(**BASE)
+    assert dev.CONSENT_PORTAL_URL.startswith("http://localhost")
+    assert dev.PASSWORD_RESET_URL.startswith("http://localhost")
+
+
+# -----------------------------------------------------------------------------
+# Settings with no safe default
+# -----------------------------------------------------------------------------
+
+
+def test_production_requires_an_explicit_proxy_decision() -> None:
+    """Both values are wrong in the wrong place.
+
+    Behind a proxy, false collapses every anonymous rate limit into one bucket
+    keyed on the proxy's own address. Directly exposed, true lets any client
+    spoof X-Forwarded-For and reset its own budget. Inheriting either is a
+    guess.
+    """
+    without = {k: v for k, v in PRODUCTION.items() if k != "TRUST_PROXY_HEADERS"}
+
+    with pytest.raises(ValidationError) as caught:
+        Settings(**without)
+
+    assert "TRUST_PROXY_HEADERS" in str(caught.value)
+
+
+@pytest.mark.parametrize("choice", (True, False))
+def test_either_explicit_proxy_choice_is_accepted(choice: bool) -> None:
+    Settings(**{**PRODUCTION, "TRUST_PROXY_HEADERS": choice})
+
+
+def test_production_refuses_test_prefixed_api_keys() -> None:
+    with pytest.raises(ValidationError) as caught:
+        Settings(**{**PRODUCTION, "API_KEY_ENVIRONMENT": "test"})
+
+    assert "API_KEY_ENVIRONMENT" in str(caught.value)
+
+
+def test_production_refuses_hsts_disabled_by_zero() -> None:
+    """Zero is a valid header value meaning "forget this policy".
+
+    So the header is still sent and the protection is gone, which reads as
+    configured.
+    """
+    with pytest.raises(ValidationError) as caught:
+        Settings(**{**PRODUCTION, "HSTS_MAX_AGE_SECONDS": 0})
+
+    assert "HSTS_MAX_AGE_SECONDS" in str(caught.value)
+
+
+def test_the_production_fixture_still_starts() -> None:
+    """The fixture is a deployment that SHOULD boot.
+
+    It has broken four times now as guards landed, and each time it was the
+    fixture describing a deployment that would have started and then failed.
+    """
+    assert Settings(**PRODUCTION).is_production

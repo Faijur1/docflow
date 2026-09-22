@@ -131,7 +131,7 @@ Employee erasure already worked and never depended on this.
 
 ---
 
-## Deployment settings introduced by M-5, M-6 and L-5
+## Deployment settings that production refuses to start without
 
 Production will refuse to start until these are set. That is deliberate: each
 has a development default that is silently wrong in production, and a service
@@ -144,7 +144,56 @@ ALLOWED_HOSTS=docflow-api.onrender.com
 BACKEND_CORS_ORIGINS=https://docflow-portal.vercel.app
 COOKIE_SECURE=true
 EMAIL_FROM=noreply@your-verified-domain.com
+
+# Emailed to an EMPLOYEE. Loopback and http are refused: nothing on our side
+# reveals a dead link, because we are never the recipient.
+CONSENT_PORTAL_URL=https://docflow-portal.vercel.app/consent
+PASSWORD_RESET_URL=https://docflow-portal.vercel.app/reset-password
+
+# No default is safe. Behind a proxy, false keys every anonymous rate limit
+# to the proxy's own address and collapses them into one bucket; directly
+# exposed, true lets a client spoof X-Forwarded-For and reset its own budget.
+TRUST_PROXY_HEADERS=true
+
+# Otherwise production keys are minted 'dfk_test_', which is what someone
+# reads to decide whether a leaked key is serious.
+API_KEY_ENVIRONMENT=live
 ```
+
+### Secrets: two rules enforced in every environment
+
+The five long-lived secrets — `SECRET_KEY`, `BLIND_INDEX_PEPPER`, `OTP_PEPPER`,
+`SWEEP_TRIGGER_TOKEN`, `AUDIT_OVERSIGHT_TOKEN` — must not contain a placeholder
+marker, and must all differ from one another.
+
+Both are checked everywhere, not just in production, because neither is about a
+development default. Every placeholder in `.env.example` is 36 characters, so
+all five satisfied the 32-character minimum: copying the file and filling in
+only the database credentials produced a service that started, signed sessions
+with a value published in this repository, and reported itself healthy. That is
+worse than an unset variable, which fails loudly.
+
+Reuse is the same shape. Sharing one value across `SECRET_KEY` and
+`BLIND_INDEX_PEPPER` means a single disclosure breaks both session signing and
+the blind index over employee email addresses — and that index is what stops
+the database revealing which employees are in it.
+
+### COOKIE_DOMAIN — not guarded, and needs a decision
+
+Deliberately has no startup check: the correct value depends on a deployment
+topology the process cannot observe, so a guess would be worse than a
+documented default.
+
+| Layout | Value |
+|--------|-------|
+| Portal and API on the same host | leave empty (host-only cookie, the tighter default) |
+| Different subdomains of one domain, e.g. `portal.example.com` + `api.example.com` | the shared parent, `.example.com` |
+| Unrelated domains | a cookie cannot be shared; this will not fix it |
+
+Getting it wrong fails silently: sign-in returns 200, `Set-Cookie` is sent, the
+browser discards it because the domain does not match, and every later request
+is anonymous. It presents as sessions expiring instantly rather than as
+misconfiguration. Never set it to a public suffix.
 
 `EMAIL_FROM` must be on a domain verified with the email provider. The default,
 `onboarding@resend.dev`, is a shared sender that delivers only to the address
