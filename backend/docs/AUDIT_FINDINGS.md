@@ -9,16 +9,63 @@ Severity is about consequence if exploited, not about effort to fix.
 
 ## Open
 
-### M-4 (remaining L-tier items)
+Nothing from the audit itself is outstanding. What remains is blocked on
+decisions or infrastructure rather than on code, and is recorded here so an
+empty findings list is not mistaken for a finished system.
 
-See the session notes: `pip` advisory (tooling only, not shipped), delivery grant
-"single-use" wording, unlabelled textarea on the grant panel, silent truncation
-of the aggregate audit view beyond `AUDIT_TRANSFER_SCOPE_LIMIT`, and the
-`SyntaxWarning` in `scripts/run_sql_script.py`.
+| Item | Status | Blocked on |
+|------|--------|-----------|
+| **Malware scanning** | Accepted risk for the closed pilot, disclosed in writing | A paid tier (ClamAV needs ~1–1.3 GB against a 512 MB instance) or a third-party processor. See `DESIGN_malware_scanning.md` and `PILOT_DISCLOSURE.md` |
+| **Notice v3.0.0** | Drafted, registered, deliberately not current | Must not go current until scanning actually runs; a test pins this |
+| **Sender domain verification** | Deferred | A domain, and the product name being final. Consent email currently delivers only to the provider account owner, so no real employee can be reached |
+| **`CONSENT_PORTAL_URL` / `PASSWORD_RESET_URL`** | Guarded in production | A deployed frontend. Verification alone moves this from "nobody receives the email" to "everybody receives one they cannot act on" |
+| **`COOKIE_DOMAIN`** | Documented, deliberately unguarded | A deployment topology. See below |
+| **Component rendering tests** | Not written | Nothing — `UploadControl` and `CollectControl` need jsdom and a React plugin. The security-relevant logic is covered; this is presentation |
+| **`deactivated` company path has no UI** | Works, unreachable from the console | Nothing. Retiring a company currently needs a script calling `AdminService`. A capability that exists and cannot be reached is how D-3 began |
+
+The last two are the only ones that are purely work rather than waiting.
 
 ---
 
 ## Closed — detail
+
+### M-4 (remaining L-tier items) — CLOSED
+
+Four items done; one accepted with no action.
+
+**Silent truncation of the aggregate audit view.** A company with more than
+`AUDIT_TRANSFER_SCOPE_LIMIT` transfers had its oldest silently excluded, and
+nothing in the response said so — a reader could not distinguish a transfer
+with no history from one outside the scope, since both render as an empty
+page. `query_trail` now returns `scope_complete`, the response carries it, and
+the cap is logged with the setting name.
+
+Two bugs surfaced while fixing it. `_assert_company_scope` also fetches the
+capped list, so every *single-transfer* query would have reported an incomplete
+scope — the cap means incompleteness only when the list builds the scope, not
+when it verifies one. And that fetch ran before the `transfer_id` early return,
+so the list was loaded even when unused; returning first fixed the flag and
+removed a query from every single-transfer request.
+
+**The delivery grant is not single-use.** The portal claimed it was. The grant
+is a signed statement verified without calling us, and nothing records that one
+has been spent — the nonce exists so the *receiving* company can detect replay,
+which is their check, not our guarantee. Until it expires, whoever holds it can
+deliver with it. Corrected, with a note on the page so the claim cannot return.
+
+**Grant textarea had no accessible name.** Label was visual only, no
+`htmlFor`/`id`. A screen reader announced an unnamed box containing a long
+opaque string, on the one value that is shown once and must be copied.
+
+**`SyntaxWarning` in `scripts/run_sql_script.py`.** `\e`, `\s`, `\p` read as
+invalid escapes in a docstring documenting psql meta-commands. Raw strings now;
+these become errors in a future Python.
+
+**`pip` advisory — accepted, no action.** It affects the installer, which is
+build tooling and is not part of the deployed application. Revisit if pip ever
+enters a runtime path.
+
+---
 
 ### D-1 — `ON DELETE SET NULL` on `audit_log` could never fire — CLOSED
 
