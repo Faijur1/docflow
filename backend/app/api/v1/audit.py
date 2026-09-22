@@ -146,7 +146,7 @@ def query_audit_trail(
         before_seq=before_seq,
     )
 
-    entries, next_cursor, has_more = service.query_trail(
+    entries, next_cursor, has_more, scope_complete = service.query_trail(
         scope=AuditScope(company_id=context.company_id),
         params=params,
         limit=limit,
@@ -156,6 +156,7 @@ def query_audit_trail(
         next_cursor=next_cursor,
         has_more=has_more,
         page_size=len(entries),
+        scope_complete=scope_complete,
     )
 
 
@@ -258,7 +259,7 @@ def oversight_audit_trail(
         before_seq=before_seq,
     )
 
-    entries, next_cursor, has_more = service.query_trail(
+    entries, next_cursor, has_more, scope_complete = service.query_trail(
         scope=AuditScope(oversight=True), params=params, limit=limit
     )
 
@@ -267,6 +268,7 @@ def oversight_audit_trail(
         next_cursor=next_cursor,
         has_more=has_more,
         page_size=len(entries),
+        scope_complete=scope_complete,
     )
 
 

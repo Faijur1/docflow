@@ -64,13 +64,24 @@ class AuditQueryService:
 
     def query_trail(
         self, *, scope: AuditScope, params: AuditQueryParams, limit: int
-    ) -> tuple[list[dict], int | None, bool]:
-        """Return (entries, next_cursor, has_more).
+    ) -> tuple[list[dict], int | None, bool, bool]:
+        """Return (entries, next_cursor, has_more, scope_complete).
 
         One extra row is fetched beyond the page size to determine has_more
         without a second count query.
+
+        `scope_complete` is False when this company has more transfers than
+        AUDIT_TRANSFER_SCOPE_LIMIT and the oldest were left out of the scope.
+        It is reported rather than inferred: an audit trail that quietly omits
+        entries is worse than one that refuses, because the reader cannot tell
+        "nothing happened" from "we did not look there".
         """
         limit = min(limit, settings.AUDIT_MAX_PAGE_SIZE)
+
+        # Per call, not per instance: the service is constructed per request
+        # today, but a truthy value carried over from an earlier query would
+        # report a complete scope for an incomplete one.
+        self._scope_complete = True
 
         # A transfer filter is a claim of access, so it is verified rather than
         # quietly ignored. Previously a company filtering by a transfer it was
@@ -98,7 +109,7 @@ class AuditQueryService:
 
         entries = [self._shape(row, oversight=scope.oversight) for row in page]
         next_cursor = page[-1]["seq"] if page and has_more else None
-        return entries, next_cursor, has_more
+        return entries, next_cursor, has_more, self._scope_complete
 
     def get_transfer_trail(
         self, *, transfer_id: UUID, scope: AuditScope, limit: int
@@ -236,16 +247,24 @@ class AuditQueryService:
 
         company_id = str(scope.company_id)
 
+        if params.transfer_id is not None:
+            # Party-ship was verified in query_trail before we got here, so the
+            # transfer filter alone is the correct and complete scope.
+            #
+            # Returned BEFORE the transfer list is fetched, not after. That
+            # list is capped, and consulting it here would both cost a query
+            # nobody needs and mark a complete single-transfer answer as
+            # incomplete.
+            return query.eq("transfer_id", str(params.transfer_id))
+
         # A transfer event is stamped with the receiving company, so filtering
         # on company_id alone would hide a releasing company's own transfers
         # from it. The scope is therefore "my company's entries, plus entries on
         # any transfer I am a party to".
-        transfer_ids = self._my_transfer_ids(scope.company_id)
-
-        if params.transfer_id is not None:
-            # Party-ship was verified in query_trail before we got here, so the
-            # transfer filter alone is the correct and complete scope.
-            return query.eq("transfer_id", str(params.transfer_id))
+        transfer_ids, capped = self._my_transfer_ids(scope.company_id)
+        if capped:
+            # Only here does the cap mean the ANSWER is incomplete.
+            self._scope_complete = False
 
         if transfer_ids:
             clauses = ",".join(
@@ -256,11 +275,20 @@ class AuditQueryService:
 
         return query.eq("company_id", company_id)
 
-    def _my_transfer_ids(self, company_id: UUID) -> list[str]:
+    def _my_transfer_ids(self, company_id: UUID) -> tuple[list[str], bool]:
         """Transfer ids this company is a party to, bounded.
 
         Bounded because the clause list goes into a query; beyond the cap the
         per-transfer endpoint gives complete history for any single transfer.
+
+        Returns (ids, capped). Capped is returned rather than recorded on the
+        instance because the two callers mean different things by it: when the
+        list BUILDS the scope, hitting the cap means the answer is incomplete
+        and the reader must be told. When it only VERIFIES a result that was
+        already scoped by transfer id, the cap says nothing about completeness
+        - and reporting it there would mark every single-transfer query
+        incomplete, which is a false alarm in the direction that erodes trust
+        in the true ones.
         """
         rows = (
             self._db.table("transfers")
@@ -272,7 +300,19 @@ class AuditQueryService:
             .limit(settings.AUDIT_TRANSFER_SCOPE_LIMIT)
             .execute()
         ).data
-        return [row["id"] for row in rows]
+
+        capped = len(rows) >= settings.AUDIT_TRANSFER_SCOPE_LIMIT
+        if capped:
+            logger.warning(
+                "Audit scope for company %s hit the %s-transfer cap; the "
+                "aggregate trail omits its oldest transfers. Raise "
+                "AUDIT_TRANSFER_SCOPE_LIMIT or use the per-transfer endpoint, "
+                "which is always complete.",
+                company_id,
+                settings.AUDIT_TRANSFER_SCOPE_LIMIT,
+            )
+
+        return [row["id"] for row in rows], capped
 
     @staticmethod
     def _apply_filters(query, params: AuditQueryParams):
@@ -295,7 +335,8 @@ class AuditQueryService:
 
     def _assert_company_scope(self, rows: list[dict], company_id: UUID) -> None:
         """Verify every returned row is legitimately visible to this company."""
-        permitted_transfers = set(self._my_transfer_ids(company_id))
+        permitted_transfers, _capped = self._my_transfer_ids(company_id)
+        permitted_transfers = set(permitted_transfers)
         for row in rows:
             if row.get("company_id") == str(company_id):
                 continue

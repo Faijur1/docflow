@@ -68,6 +68,15 @@ class AuditPage(BaseModel):
     has_more: bool = False
     page_size: int
 
+    # False when this company has more transfers than the scope cap and the
+    # oldest were excluded. Distinct from has_more, which is about paging
+    # through a complete result: this says the result itself is incomplete.
+    #
+    # Stated because an audit trail that quietly omits entries is worse than
+    # one that refuses. A reader cannot tell a transfer with no history from
+    # one that fell outside the scope, and both look like an empty page.
+    scope_complete: bool = True
+
 
 class AuditPageOversight(AuditPage):
     entries: list[AuditEntryOversight]

@@ -282,7 +282,7 @@ def test_company_sees_only_its_own_entries(
     _audit(db, company_id=CO_A)
     _audit(db, company_id=CO_C)
 
-    entries, _cursor, _more = service.query_trail(
+    entries, _cursor, _more, _complete = service.query_trail(
         scope=_company(CO_A), params=AuditQueryParams(), limit=50
     )
 
@@ -301,7 +301,7 @@ def test_releasing_company_sees_entries_on_its_own_transfers(
     transfer = _transfer(db, from_company_id=CO_A, to_company_id=CO_B)
     _audit(db, company_id=CO_B, transfer_id=transfer["id"])
 
-    entries, _c, _m = service.query_trail(
+    entries, _c, _m, _complete = service.query_trail(
         scope=_company(CO_A), params=AuditQueryParams(), limit=50
     )
 
@@ -315,7 +315,7 @@ def test_unrelated_company_sees_nothing(
     transfer = _transfer(db, from_company_id=CO_A, to_company_id=CO_B)
     _audit(db, company_id=CO_B, transfer_id=transfer["id"])
 
-    entries, _c, _m = service.query_trail(
+    entries, _c, _m, _complete = service.query_trail(
         scope=_company(CO_C), params=AuditQueryParams(), limit=50
     )
     assert entries == []
@@ -365,7 +365,7 @@ def test_oversight_sees_every_tenant(
     _audit(db, company_id=CO_B)
     _audit(db, company_id=CO_C)
 
-    entries, _c, _m = service.query_trail(
+    entries, _c, _m, _complete = service.query_trail(
         scope=OVERSIGHT, params=AuditQueryParams(), limit=50
     )
     assert len(entries) == 3
@@ -382,7 +382,7 @@ def test_company_responses_omit_ip_and_user_agent(
     """These are personal data - often the employee's own IP at consent time."""
     _audit(db, company_id=CO_A, ip_address="203.0.113.9", user_agent="Mozilla/5.0")
 
-    entries, _c, _m = service.query_trail(
+    entries, _c, _m, _complete = service.query_trail(
         scope=_company(CO_A), params=AuditQueryParams(), limit=50
     )
 
@@ -397,7 +397,7 @@ def test_oversight_responses_include_ip_for_incident_response(
 ) -> None:
     _audit(db, company_id=CO_A, ip_address="203.0.113.9")
 
-    entries, _c, _m = service.query_trail(
+    entries, _c, _m, _complete = service.query_trail(
         scope=OVERSIGHT, params=AuditQueryParams(), limit=50
     )
     assert entries[0]["ip_address"] == "203.0.113.9"
@@ -422,7 +422,7 @@ def test_prev_hash_is_never_exposed(
     _audit(db, company_id=CO_A)
 
     for scope in (_company(CO_A), OVERSIGHT):
-        entries, _c, _m = service.query_trail(
+        entries, _c, _m, _complete = service.query_trail(
             scope=scope, params=AuditQueryParams(), limit=50
         )
         assert "prev_hash" not in entries[0]
@@ -438,7 +438,7 @@ def test_filter_by_action(service: AuditQueryService, db: StubClient) -> None:
     _audit(db, company_id=CO_A, action="consent.granted")
     _audit(db, company_id=CO_A, action="transfer.created")
 
-    entries, _c, _m = service.query_trail(
+    entries, _c, _m, _complete = service.query_trail(
         scope=_company(CO_A),
         params=AuditQueryParams(action="consent.granted"),
         limit=50,
@@ -451,7 +451,7 @@ def test_filter_by_outcome(service: AuditQueryService, db: StubClient) -> None:
     _audit(db, company_id=CO_A, outcome="success")
     _audit(db, company_id=CO_A, outcome="denied")
 
-    entries, _c, _m = service.query_trail(
+    entries, _c, _m, _complete = service.query_trail(
         scope=_company(CO_A), params=AuditQueryParams(outcome="denied"), limit=50
     )
     assert len(entries) == 1
@@ -464,7 +464,7 @@ def test_filter_by_date_range(service: AuditQueryService, db: StubClient) -> Non
     _audit(db, company_id=CO_A, occurred_at=old.isoformat())
     _audit(db, company_id=CO_A, occurred_at=recent.isoformat())
 
-    entries, _c, _m = service.query_trail(
+    entries, _c, _m, _complete = service.query_trail(
         scope=_company(CO_A),
         params=AuditQueryParams(
             occurred_from=datetime.now(timezone.utc) - timedelta(days=1)
@@ -490,7 +490,7 @@ def test_pagination_walks_the_whole_trail_without_repeats(
     seen: list[int] = []
     cursor = None
     for _ in range(10):   # bounded, so a broken cursor cannot loop forever
-        entries, cursor, has_more = service.query_trail(
+        entries, cursor, has_more, _complete = service.query_trail(
             scope=_company(CO_A),
             params=AuditQueryParams(before_seq=cursor),
             limit=10,
@@ -512,7 +512,7 @@ def test_page_size_is_capped_regardless_of_request(
     for _ in range(settings.AUDIT_MAX_PAGE_SIZE + 50):
         _audit(db, company_id=CO_A)
 
-    entries, _c, _m = service.query_trail(
+    entries, _c, _m, _complete = service.query_trail(
         scope=_company(CO_A), params=AuditQueryParams(), limit=10_000
     )
     assert len(entries) <= settings.AUDIT_MAX_PAGE_SIZE
@@ -523,7 +523,7 @@ def test_cursor_is_null_on_the_final_page(
 ) -> None:
     _audit(db, company_id=CO_A)
 
-    entries, cursor, has_more = service.query_trail(
+    entries, cursor, has_more, _complete = service.query_trail(
         scope=_company(CO_A), params=AuditQueryParams(), limit=50
     )
     assert len(entries) == 1
@@ -664,3 +664,106 @@ def test_unknown_consent_record_is_not_found(
         service.verify_consent_record(
             consent_id=uuid.uuid4(), scope=_company(CO_A)
         )
+
+
+# -----------------------------------------------------------------------------
+# An incomplete scope says so
+# -----------------------------------------------------------------------------
+
+
+def test_scope_is_complete_for_an_ordinary_company(
+    service: AuditQueryService, db: StubClient
+) -> None:
+    _transfer(db)
+    _audit(db, company_id=CO_A)
+
+    _entries, _cursor, _more, complete = service.query_trail(
+        scope=_company(CO_A), params=AuditQueryParams(), limit=50
+    )
+
+    assert complete is True
+
+
+def test_hitting_the_transfer_cap_is_reported(
+    service: AuditQueryService, db: StubClient, monkeypatch
+) -> None:
+    """The aggregate trail stops covering the oldest transfers, silently.
+
+    Nothing about the response looks different: the page is simply shorter,
+    and a reader cannot tell a transfer with no history from one that fell
+    outside the scope. For an audit trail that is the worst property to have,
+    so the incompleteness is stated rather than left to be inferred.
+    """
+    from app.services import audit_query
+
+    monkeypatch.setattr(
+        audit_query.settings, "AUDIT_TRANSFER_SCOPE_LIMIT", 3, raising=False
+    )
+    for _ in range(3):
+        _transfer(db)
+    _audit(db, company_id=CO_A)
+
+    _entries, _cursor, _more, complete = service.query_trail(
+        scope=_company(CO_A), params=AuditQueryParams(), limit=50
+    )
+
+    assert complete is False
+
+
+def test_the_cap_is_also_logged(
+    service: AuditQueryService, db: StubClient, monkeypatch, caplog
+) -> None:
+    """An operator should not have to read a JSON field to find out.
+
+    The response tells the reader; the log tells whoever can raise the limit.
+    """
+    import logging
+
+    from app.services import audit_query
+
+    monkeypatch.setattr(
+        audit_query.settings, "AUDIT_TRANSFER_SCOPE_LIMIT", 2, raising=False
+    )
+    for _ in range(2):
+        _transfer(db)
+
+    with caplog.at_level(logging.WARNING):
+        service.query_trail(
+            scope=_company(CO_A), params=AuditQueryParams(), limit=50
+        )
+
+    logged = chr(10).join(r.getMessage() for r in caplog.records)
+    assert "cap" in logged
+    assert "AUDIT_TRANSFER_SCOPE_LIMIT" in logged
+
+
+def test_completeness_does_not_leak_between_queries(
+    service: AuditQueryService, db: StubClient, monkeypatch
+) -> None:
+    """Reset per call, not per instance.
+
+    A truthy value carried over from an earlier query would report a complete
+    scope for an incomplete one - and the direction of that mistake is the
+    dangerous one.
+    """
+    from app.services import audit_query
+
+    monkeypatch.setattr(
+        audit_query.settings, "AUDIT_TRANSFER_SCOPE_LIMIT", 2, raising=False
+    )
+    for _ in range(2):
+        _transfer(db)
+
+    _e, _c, _m, first = service.query_trail(
+        scope=_company(CO_A), params=AuditQueryParams(), limit=50
+    )
+    assert first is False
+
+    # A single-transfer query does not consult the capped list at all.
+    one = _transfer(db, from_company_id=CO_A)
+    _e2, _c2, _m2, second = service.query_trail(
+        scope=_company(CO_A),
+        params=AuditQueryParams(transfer_id=uuid.UUID(one["id"])),
+        limit=50,
+    )
+    assert second is True, "completeness leaked from the previous query"

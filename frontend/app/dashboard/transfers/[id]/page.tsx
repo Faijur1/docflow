@@ -16,12 +16,18 @@
  *
  * THE DELIVERY GRANT IS SHOWN ONCE
  * --------------------------------
- * Starting a transfer mints a short-lived, single-use capability token. The API
+ * Starting a transfer mints a short-lived, signed capability token. The API
  * returns it exactly once and cannot return it again; it appears in no list, no
  * detail response, and no audit record. So it is held in component state,
  * displayed with an explicit warning, and lost on navigation or refresh - which
  * is the correct behaviour for a credential, not an oversight to be fixed by
  * storing it somewhere.
+ *
+ * It is NOT single-use, and the copy must not say so. The grant is a signed
+ * statement verified without calling us, and nothing here records that one has
+ * been spent - the nonce exists so the RECEIVING company can detect a replay,
+ * which is their check to make, not a guarantee we provide. Until it expires,
+ * whoever holds it can deliver with it.
  */
 
 import Link from "next/link";
@@ -507,6 +513,8 @@ function GrantPanel({
   grant: TransferStart;
   onDismiss: () => void;
 }) {
+  const grantId = useId();
+  const grantHintId = useId();
   const [copied, setCopied] = useState(false);
   // Narrowed by the caller: this panel is only rendered for a webhook start,
   // which is the only route that mints one.
@@ -529,10 +537,12 @@ function GrantPanel({
       <SectionTitle>Delivery grant &mdash; shown once</SectionTitle>
       <div className="mt-3">
         <Notice tone="warning" title="Copy this now">
-          This is a single-use credential authorising delivery of the approved
-          documents, and it expires shortly. We cannot show it again: leaving or
-          refreshing this page loses it, and you would have to start over. Treat
-          it like a password &mdash; do not email it or paste it into a ticket.
+          This authorises delivery of the approved documents for this
+          transfer. Anyone holding it can use it until it expires, shortly
+          &mdash; we do not track its use and cannot revoke it, so treat it
+          like a password: do not email it or paste it into a ticket. We
+          cannot show it again either; leaving or refreshing this page loses
+          it, and you would have to start over.
         </Notice>
       </div>
 
@@ -556,16 +566,32 @@ function GrantPanel({
       </dl>
 
       <div className="mt-4">
-        <label className="block text-[13px] font-medium uppercase tracking-wide text-ink-faint">
-          Grant
+        {/*
+          htmlFor/id, not just a styled line of text above the box. Without
+          the association a screen reader announces an unnamed multi-line
+          text field containing a long opaque string, with no indication of
+          what it is or that it will not be shown again - and this is the one
+          value on the page the user must not fail to copy.
+        */}
+        <label
+          htmlFor={grantId}
+          className="block text-[13px] font-medium uppercase tracking-wide text-ink-faint"
+        >
+          Delivery grant
         </label>
         <textarea
+          id={grantId}
           readOnly
           value={token}
           rows={3}
+          spellCheck={false}
+          aria-describedby={grantHintId}
           onFocus={(event) => event.currentTarget.select()}
           className="mt-2 w-full rounded-md border border-line bg-canvas px-3.5 py-2.5 font-mono text-[13px]"
         />
+        <p id={grantHintId} className="mt-1.5 text-[13px] text-ink-faint">
+          Shown once. Copy it before leaving this page.
+        </p>
       </div>
 
       <div className="mt-4 flex flex-wrap items-center gap-3">

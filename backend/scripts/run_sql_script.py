@@ -1,4 +1,4 @@
-"""Run a psql-style verification script through psycopg.
+r"""Run a psql-style verification script through psycopg.
 
 verify_schema.sql was written for psql and uses meta-commands (\echo, \set,
 \pset) that psycopg cannot execute. This splits the file at \echo boundaries,
@@ -27,7 +27,7 @@ def main(argv: list[str]) -> int:
     chunks: list[tuple[str | None, list[str]]] = [(None, [])]
     for line in sql.splitlines():
         stripped = line.strip()
-        if stripped.startswith("\echo"):
+        if stripped.startswith(r"\echo"):
             label = stripped[5:].strip().strip("'")
             chunks.append((label, []))
         elif stripped.startswith("\\"):
