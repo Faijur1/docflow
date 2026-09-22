@@ -1113,6 +1113,24 @@ function CollectControl({
         again.
       </Notice>
 
+      {/*
+        Deliberately NOT a second Notice. The warning above is the consequence
+        of this click and cannot be undone; this is standing advice that is
+        true of every document here. Giving both the same visual weight would
+        leave two alarms competing and neither being read.
+
+        It states what the platform does not do. It says nothing about what it
+        does check - the format validation is real, but mentioning it here
+        would read as partial reassurance, and the one thing this paragraph
+        must not do is suggest the file has been looked at.
+      */}
+      <p className="mt-3 text-[13px] leading-relaxed text-ink-muted">
+        <span className="font-medium text-ink">Not checked for malware.</span>{" "}
+        DocFlow does not scan documents for viruses or malicious content.
+        Before you open this file, scan it with your own tools, as you would
+        any attachment from outside your organisation.
+      </p>
+
       <div className="mt-3 flex flex-wrap gap-2">
         <Button onClick={collect} disabled={busy}>
           {busy ? "Collecting..." : "Download and delete from DocFlow"}

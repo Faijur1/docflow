@@ -187,10 +187,64 @@ transfer of the documents you have selected.
 """
 
 
+def _render_v3_0_0(ctx: NoticeContext) -> str:
+    """As v2.0.0, with malware scanning disclosed. NOT YET CURRENT - see below.
+
+    DRAFTED AHEAD OF THE SCANNER, AND MUST NOT GO CURRENT BEFORE IT
+    ---------------------------------------------------------------
+    This text states that documents are checked automatically for malicious
+    content. That is not true today: the platform performs no such check, and
+    a pilot is running under an explicitly recorded disclosure that it does
+    not (docs/PILOT_DISCLOSURE.md).
+
+    Making this version current before scanning exists would be the exact
+    failure the versioning scheme was built to prevent - a promise snapshotted
+    into every consent granted under it, unfixable in place, and this time
+    wrong in the employee's favour rather than merely out of date. A test pins
+    CURRENT_NOTICE_VERSION against it.
+
+    WHY IT IS WRITTEN NOW
+    ---------------------
+    Scanning requires a notice change even when the scanner is self-hosted,
+    because v2.0.0 says our systems do not read the document. An automated
+    scan is our systems reading it. That makes the notice the long pole rather
+    than the infrastructure, and the drafting is identical whenever the
+    scanner lands. See docs/DESIGN_malware_scanning.md.
+
+    TWO WORDINGS THAT SHOULD NOT BE SOFTENED
+    ----------------------------------------
+    "Where they do" carries forward the conditional from v2.0.0. Scanning can
+    only ever cover documents that pass through the platform; on the webhook
+    route they go straight to the receiving company and are never seen here. A
+    flat "we check your documents" would be false for every such transfer.
+
+    "No person at DocFlow reads your documents" is the honest distinction
+    being drawn. The machine reads all of them. Saying so, and separating it
+    from human access, is more accurate than either the old blanket denial or
+    a vague claim of privacy.
+    """
+    return _render_v2_0_0(ctx).replace(
+        """While a document is passing through, our systems are technically able to read
+it, because we have to hand it on. We do not do so, except where the law
+requires it of us.""",
+        """While a document is passing through, our systems are technically able to read
+it, because we have to hand it on. Where they do pass through us, we check them
+automatically for viruses and other malicious content, and refuse anything we
+find, so that what reaches your new employer is safe to open. That check is
+done by our own systems and the document is not sent anywhere else for it.
+
+No person at DocFlow reads your documents, and we do not use them for any other
+purpose, except where the law requires it of us.""",
+    )
+
+
 # Registry of every notice version ever published. Entries are append-only.
 _RENDERERS = {
     "v1.0.0": _render_v1_0_0,
     "v2.0.0": _render_v2_0_0,
+    # Drafted, reviewed, and deliberately NOT current: it discloses a malware
+    # check the platform does not yet perform. See _render_v3_0_0.
+    "v3.0.0": _render_v3_0_0,
 }
 
 CURRENT_NOTICE_VERSION = "v2.0.0"

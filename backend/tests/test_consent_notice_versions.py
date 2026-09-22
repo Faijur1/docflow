@@ -254,3 +254,91 @@ def test_no_consent_means_no_custody(service) -> None:
     """A transfer with no grant at all is not a licence to hold files."""
     assert service.platform_custody_permitted(uuid.uuid4()) is False
 
+
+# -----------------------------------------------------------------------------
+# v3.0.0 - drafted ahead of the scanner it describes
+# -----------------------------------------------------------------------------
+
+
+def test_v3_is_not_current_until_the_scanner_exists() -> None:
+    """The one thing that must not happen by accident.
+
+    v3.0.0 tells the employee their documents are checked for malicious
+    content. The platform does not do that yet - a pilot is running under an
+    explicit disclosure that it does not (docs/PILOT_DISCLOSURE.md).
+
+    Consent text is snapshotted at grant time and cannot be corrected in
+    place, so making this current early would write a false assurance into
+    every consent taken under it. That is the same class of mistake v2.0.0
+    was created to fix, except reversed: v1.0.0 became out of date, whereas
+    this would be untrue on the day it shipped.
+
+    When scanning is live, this test is deleted in the SAME change that flips
+    the version - not before, and not in a tidy-up afterwards.
+    """
+    from app.services.consent_notice import CURRENT_NOTICE_VERSION
+
+    assert CURRENT_NOTICE_VERSION != "v3.0.0", (
+        "v3.0.0 promises a malware check. Do not make it current until the "
+        "scanner is actually running."
+    )
+
+
+def test_the_current_notice_always_permits_custody() -> None:
+    """Bumping the version has to bump the custody set with it.
+
+    These are two separate structures that have to agree: a version that is
+    current but absent from _PASS_THROUGH_VERSIONS would refuse every upload,
+    and the failure would look like a consent fault rather than a missed
+    edit - which is exactly how a missing column on the grant projection once
+    presented.
+    """
+    from app.services.consent_notice import (
+        CURRENT_NOTICE_VERSION,
+        permits_platform_custody,
+    )
+
+    assert permits_platform_custody(CURRENT_NOTICE_VERSION), (
+        f"{CURRENT_NOTICE_VERSION} is current but not in "
+        "_PASS_THROUGH_VERSIONS, so every upload would be refused."
+    )
+
+
+def test_v3_discloses_scanning_without_overpromising() -> None:
+    from app.services.consent_notice import render_notice
+
+    text = render_notice(CTX, version="v3.0.0")
+
+    # The disclosure itself.
+    assert "malicious content" in text
+    assert "not sent anywhere else" in text
+
+    # The human/machine distinction, which is the honest part: the machine
+    # reads every document, and the notice says so rather than implying
+    # nobody looks at all.
+    assert "No person at DocFlow reads your documents" in text
+
+    # The conditional must survive. Scanning cannot cover the webhook route,
+    # where documents never reach the platform, so an unqualified claim would
+    # be false for those transfers.
+    assert "Where they do pass through us" in text
+
+    # The v2.0.0 sentence it replaces must be gone, not merely added to.
+    assert "We do not do so, except where the law" not in text
+
+
+def test_v3_keeps_everything_v2_promised() -> None:
+    """A new version supersedes one section. It must not quietly drop others."""
+    from app.services.consent_notice import render_notice
+
+    v2 = render_notice(CTX, version="v2.0.0")
+    v3 = render_notice(CTX, version="v3.0.0")
+
+    for promise in (
+        "They are encrypted while we hold them.",
+        "You may withdraw this consent at any time",
+        "You may allow only some of the documents listed above",
+        "Digital Personal Data Protection Act, 2023",
+    ):
+        assert promise in v2
+        assert promise in v3, f"v3.0.0 dropped: {promise}"
