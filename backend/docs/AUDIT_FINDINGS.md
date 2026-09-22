@@ -9,63 +9,106 @@ Severity is about consequence if exploited, not about effort to fix.
 
 ## Open
 
-### D-1 — `ON DELETE SET NULL` on `audit_log` can never fire (medium)
-
-**Needs a retention-policy decision before production.** Not blocking today.
-
-`audit_log.company_id` and `audit_log.transfer_id` are declared
-`ON DELETE SET NULL` (`0006_audit_log.sql`). Nulling a column is an `UPDATE`,
-and the `audit_log_no_mutation` trigger rejects every `UPDATE` and `DELETE` on
-that table. The two clauses therefore contradict each other and neither can run.
-
-Observed while removing a leftover test company (M-2 below):
-
-```
-Table public.audit_log is append-only; UPDATE is not permitted
-(attempted on row id d54bf725-...)
-```
-
-The delete rolled back atomically, so nothing was corrupted.
-
-**The trigger is right to refuse.** `audit_canonical_payload` includes
-`company_id` in the hashed payload, so nulling it would leave `record_hash` no
-longer matching the row. `verify_audit_chain()` would then report
-`record_hash mismatch: row content was altered` on those rows permanently — and
-that report is indistinguishable from genuine tampering. Allowing the `SET NULL`
-would mean routine housekeeping could forge evidence of an attack.
-
-**Consequences as things stand**
-
-- No company or transfer that has ever appeared in the audit log can be deleted.
-- That collides with the DPDP erasure obligation the retention sweeps exist to
-  serve: they erase employee references, document metadata and consent tokens,
-  but a company row referenced by any audit entry is now undeletable.
-- The failure is a confusing runtime error rather than a stated policy.
-
-**Direction preferred by the owner:** audit entries should survive company and
-transfer deletion — accountability outweighs referential tidiness. Two ways to
-express that, to be chosen deliberately:
-
-1. **`ON DELETE RESTRICT`.** Makes the current behaviour explicit and
-   intentional. Deleting a company that has audit history becomes a stated
-   refusal rather than a trigger collision. Erasure of *personal* data still
-   works, because the personal data lives in `employees_ref`, not here.
-2. **Denormalise.** Drop the foreign keys and store what the entry needs
-   (company name as it was at the time) alongside the id. The audit entry stops
-   depending on a row that may be erased later, which is closer to what an audit
-   record is for — but it duplicates data and needs care so the snapshot cannot
-   be used to reconstruct erased personal data.
-
-Either way the fix is a migration plus a decision about what erasure means for a
-*company* as distinct from a *person*. Do not change the schema before that
-decision is made.
-
 ### M-4 (remaining L-tier items)
 
 See the session notes: `pip` advisory (tooling only, not shipped), delivery grant
 "single-use" wording, unlabelled textarea on the grant panel, silent truncation
 of the aggregate audit view beyond `AUDIT_TRANSFER_SCOPE_LIMIT`, and the
 `SyntaxWarning` in `scripts/run_sql_script.py`.
+
+---
+
+## Closed — detail
+
+### D-1 — `ON DELETE SET NULL` on `audit_log` could never fire — CLOSED
+
+**Resolved by migration `0016_audit_log_restrict.sql`** and by adopting
+`deactivated` as the way to retire a company. Two claims in the original
+finding were wrong and are corrected below.
+
+#### The defect
+
+`audit_log.company_id` and `audit_log.transfer_id` were declared
+`ON DELETE SET NULL` (`0006_audit_log.sql`). Nulling a column is an `UPDATE`,
+and the `audit_log_no_mutation` trigger rejects every `UPDATE` and `DELETE` on
+that table, so the two clauses contradicted each other and neither could run.
+Observed while removing a leftover test company (M-2):
+
+```
+Table public.audit_log is append-only; UPDATE is not permitted
+```
+
+**The trigger was right to refuse.** `audit_canonical_payload()` hashes
+`company_id` and `transfer_id` into `record_hash`, so nulling either would
+leave the stored hash no longer matching the row. `verify_audit_chain()` would
+then report `record content was altered` on those rows permanently — a report
+indistinguishable from genuine tampering. Allowing the `SET NULL` would have
+meant routine housekeeping could manufacture evidence of an attack.
+
+So the *declaration* was the defect, not the trigger. It stated an intent the
+database forbids, and the next person to read it would have believed it.
+
+#### Correction 1 — denormalising would not have enabled deletion
+
+The finding offered a denormalised snapshot as the route to making companies
+deletable. It was not. `audit_log` was the only table using `SET NULL`;
+every other reference already refuses:
+
+| Table | Column | On delete |
+|-------|--------|-----------|
+| `employees_ref` | `source_company_id` | RESTRICT |
+| `transfers` | `from_company_id`, `to_company_id` | RESTRICT |
+| `consents` | `transfer_id`, `company_id` | RESTRICT |
+| `company_users`, `company_api_keys` | `company_id` | CASCADE |
+
+A company that has done anything at all was already undeletable and would have
+stayed so. Dropping the audit foreign keys would only have helped a company
+with audit entries and nothing else — one that registered and never acted,
+which is exactly and only the M-2 case. Making deletion genuinely possible
+would have required dropping RESTRICT from `transfers` and `consents` too, and
+consents are the legal evidence least appropriate to make deletable.
+
+#### Correction 2 — this was never a DPDP erasure problem
+
+The finding claimed the collision "collides with the DPDP erasure obligation".
+It does not. The DPDP protects **Data Principals, who are individuals**; a
+company has no erasure right under it. The personal data in this system is:
+
+- **`company_users`** — CASCADEs, so it is erased with the company row.
+- **`employees_ref`** — erased by `purge_employee_references()`, which needs no
+  company deleted.
+
+Employee erasure already worked and never depended on this.
+
+#### What was done
+
+1. **`RESTRICT` on both foreign keys** (`0016`). Changes no behaviour — the
+   delete was already impossible — but makes the refusal a stated rule
+   enforced at the right layer, consistent with the four neighbouring tables,
+   and produces an error naming the constraint instead of a trigger collision:
+
+   ```
+   update or delete on table "companies" violates foreign key constraint
+   "audit_log_company_id_fkey" on table "audit_log"
+   ```
+
+   `COMMENT ON CONSTRAINT` records why on each, since `RESTRICT` reports only
+   the constraint name.
+
+2. **Retiring a company is a status change, not a delete.** `company_status`
+   already had `'deactivated'` ("permanently offboarded"), reached by the
+   `rejected` decision from `pending_verification` through the admin review
+   path — which requires a reason, writes a `company_verification_decisions`
+   row and an audit entry. Deleting the row would destroy the accountability
+   record the platform exists to produce.
+
+   Note this is **terminal**: `reinstated` applies only from `suspended`, so a
+   deactivated company cannot be restored through the API.
+
+3. **M-2's leftover company retired.** `Owner Flow Ltd 4927` (`ad5fcb3d`) had
+   no users, no API keys, no transfers and two `session.started` entries. It is
+   now `deactivated` with a recorded reason and a decision record. Its audit
+   entries are intact and both hash chains verify.
 
 ---
 
@@ -77,7 +120,7 @@ of the aggregate audit view beyond `AUDIT_TRANSFER_SCOPE_LIMIT`, and the
 | H-1 | All 9 transfer endpoints unlimited; company directory fully enumerable (108/108 discovered) | Four per-company budgets, tightest on the directory lookup. Commit `98cce70` |
 | H-2 | `POST /consent/requests` unlimited; per-token OTP cap reset by re-minting, so one company could send unbounded mail to an employee | Durable per-transfer budget counted in the database, plus a per-company route limit. Commit `5dd42c7` |
 | M-1 | Dashboard list derived each row's side from a session read once at mount | Session re-read with the data it describes. Commit `d6164ca` |
-| M-2 | A leftover test account (`owner4927@ownerflow.co`) reused the fixture password hardcoded in the test suite, making it readable by anyone with repository access | Account and its API key deleted. The company row could not be deleted — see D-1 — but is inert: no users, no keys, `pending_verification`, so C-1 blocks it |
+| M-2 | A leftover test account (`owner4927@ownerflow.co`) reused the fixture password hardcoded in the test suite, making it readable by anyone with repository access | Account and its API key deleted. The company row is retained deliberately — see D-1 — and the company is now `deactivated` with a recorded reason, which is how a company is retired. Its audit history survives, which is the point |
 | M-3 | `/dashboard/new` rendered to anyone; a signed-out visitor could type a third party's personal data into a form that could not succeed | Session check on mount, unverified companies told why. Commit `d6164ca` |
 | M-5 | No `Strict-Transport-Security` header | Sent in production only — see `HSTS_MAX_AGE_SECONDS` |
 | M-6 | `TrustedHostMiddleware` allowed `*.onrender.com`, i.e. every other Render customer's hostname | Driven by `ALLOWED_HOSTS`; production refuses to start without it |
