@@ -21,8 +21,47 @@ empty findings list is not mistaken for a finished system.
 | **`CONSENT_PORTAL_URL` / `PASSWORD_RESET_URL`** | Guarded in production | A deployed frontend. Verification alone moves this from "nobody receives the email" to "everybody receives one they cannot act on" |
 | **`COOKIE_DOMAIN`** | Documented, deliberately unguarded | A deployment topology. See below |
 | **Component rendering tests** | Not written | Nothing — `UploadControl` and `CollectControl` need jsdom and a React plugin. The security-relevant logic is covered; this is presentation |
+| **D-5: a manifest cannot rename a known employee** | Correct and deliberate; operators will not expect it | Nothing — documented, see below |
 | **D-4: `service_role` holds DELETE/TRUNCATE everywhere** | Comments claim otherwise; trigger protects `audit_log` | Nothing — see below |
 | **`deactivated` company path has no UI** | Works, unreachable from the console | Nothing. Retiring a company currently needs a script calling `AdminService`. A capability that exists and cannot be reached is how D-3 began |
+
+### D-5 — a manifest cannot rename an employee the former employer already knows (low)
+
+**Correct behaviour with a surprising consequence. Documented rather than
+changed.**
+
+`find_or_create_employee_ref` matches on a blind index of the email address
+within the former employer's namespace, and returns the existing record when
+one is found. It never reports whether it found or created — because a function
+that did would let any verified company probe whether a given person worked
+somewhere, which is the exact disclosure this platform exists to control.
+
+The consequence in bulk: if an employee reference already exists for that
+address under that former employer, **the name in the manifest is ignored**.
+Observed in the first live batch: a row carrying one name attached to an
+existing reference stored under a different one, because that address had
+been used in earlier testing under the same company. The manifest's name was
+silently discarded.
+
+**Why this is not a bug.** The alternative is updating the stored name from
+whatever a manifest says, which would let the receiving company overwrite the
+former employer's own record of its former employee, by asserting a name. The
+employee reference belongs to the source company's namespace, and a counterparty
+should not be able to edit it.
+
+**Why it still needs writing down.** An operator uploading fifty rows will
+reasonably assume the names they typed are the names on file. They are not,
+for anyone already known. Nothing tells them, and the platform deliberately
+cannot, because saying "this person already existed" is the oracle.
+
+**If it is ever addressed**, the shape would be a reconciliation the SOURCE
+company performs on its own employees - not something the receiving company's
+manifest does implicitly. Any change here has to keep the find-or-create path
+silent about which of the two it did.
+
+Found during the first live bulk test.
+
+---
 
 ### D-4 — per-table GRANTs never restricted `service_role` (low)
 

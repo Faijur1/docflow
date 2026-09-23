@@ -1,6 +1,7 @@
 # Bulk transfer creation — design
 
-Status: **designed, not built.** Scoping questions answered; see Decisions.
+Status: **built and verified live.** Creation, consent and both UIs are in.
+Bulk collection remains explicitly deferred.
 
 A receiving company uploads a CSV manifest of people it has hired and where they
 came from, and the platform creates one transfer request per row.
@@ -259,3 +260,33 @@ step.
 - **Formula injection** is not a risk today because nothing is exported as CSV.
   It becomes one the moment a failure report is downloadable, and that is where
   it should be handled.
+
+
+## Verified live
+
+One manifest of three rows, uploaded through the portal by the receiving
+company, on 2026-09-23.
+
+| Line | Former employer | Outcome |
+|------|-----------------|---------|
+| 2 | verified | created, two documents, consent granted |
+| 3 | verified | created, one document, consent granted |
+| 4 | `pending_verification` | refused, `company_not_eligible` |
+
+Batch `partially_failed`, 2 created, 1 failed. Three rows took four seconds,
+which matches the ~5 round trips per row the asynchronous design was sized
+against; fifty extrapolates to about a minute, comfortably inside a background
+task and firmly outside what a request could hold.
+
+Both hash chains verified. Idempotency keys were `<batch_id>:<row_number>` as
+intended.
+
+**Neither batch table held any personal data**, checked against the actual
+contents of the uploaded file - every name, the address, and a bare `@` -
+across every column of both tables. The audit entries record counts only.
+
+One behaviour worth knowing came out of the test and is logged as D-5: an
+employee reference that already exists for that address under that former
+employer is reused, so the name in the manifest is ignored. That is the
+no-enumeration-oracle rule working as designed, and it will surprise an
+operator.
