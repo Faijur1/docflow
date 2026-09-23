@@ -128,6 +128,17 @@ class Settings(BaseSettings):
     # Delivery grants are bearer capabilities for real documents, so they are
     # deliberately short-lived. Long enough for a batch job to pick one up,
     # short enough that a leaked grant is near-worthless.
+    # --- Bulk manifests ---
+    # Small on purpose. The cap is what makes a batch processable in a single
+    # background pass on a 512 MB instance, and it is the number the design was
+    # measured against: create_transfer is ~5 round trips per row, so 50 rows
+    # is roughly 36 seconds at the median round trip observed.
+    BULK_MAX_ROWS: int = Field(default=50, ge=1, le=1000)
+    # 50 rows of this shape is a few kilobytes. A quarter of a megabyte is
+    # already far beyond anything legitimate, so the byte cap exists to stop a
+    # parser being handed something enormous, not to bound real manifests.
+    BULK_MAX_BYTES: int = Field(default=262144, ge=1024, le=5242880)
+
     DELIVERY_GRANT_TTL_MINUTES: int = Field(default=30, ge=5, le=240)
     MAX_DOCUMENTS_PER_TRANSFER: int = Field(default=10, ge=1, le=20)
 
