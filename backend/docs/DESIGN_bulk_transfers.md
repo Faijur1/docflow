@@ -61,12 +61,32 @@ shape that fits is the one already used twice in this codebase:
 2. **Process in a `BackgroundTask`**, the same mechanism that releases document
    bytes after a collection response is delivered.
 3. **Make it resumable**, because a free-tier instance can be recycled
-   mid-batch. Every row's outcome is written as it completes, so a restart
-   continues rather than repeats, and a sweep can pick up a batch stranded in
-   `processing` — mirroring `_fail_stranded_transfer` in the custody sweep.
+   mid-batch. Every row's outcome is written as it completes.
 
-Resumability is not optional here. A background task on an instance that can
-spin down at any moment is a task that will one day stop halfway.
+### Correction: the platform cannot resume on its own
+
+This was written as though a sweep could pick up a stranded batch and finish
+it. It cannot, and the reason is the other decision on this page: **the batch
+tables hold no personal data.** Continuing a half-finished batch unaided would
+require having kept every row's name, address and former employer — the second
+copy of the manifest the schema exists to avoid.
+
+So resuming is something the **operator** does, by uploading the same file
+again:
+
+- The batch is keyed on the SHA-256 of the bytes, so the same file finds the
+  same batch instead of creating a second one.
+- Each row carries `"<batch_id>:<row_number>"` as its idempotency key, so a row
+  already created returns its existing transfer rather than a duplicate.
+- Only rows still `pending` are processed.
+
+An instance recycled mid-batch leaves rows pending rather than lost, and nobody
+is emailed twice as a result, because consent requests are a separate explicit
+step.
+
+The trade is stated plainly: the platform holds less, and in exchange the
+operator has to re-upload a file they already have. A sweep that finished
+batches by itself would be a sweep that needed the manifest kept.
 
 
 ## Schema
@@ -224,7 +244,7 @@ step.
 3. The batch service: persist, process one row, resume.
 4. Endpoints, gated and rate limited.
 5. The consent step.
-6. Sweep recovery for stranded batches.
+6. ~~Sweep recovery for stranded batches.~~ Not possible without storing the manifest; resuming is a re-upload. A sweep may still *report* batches left pending, which is a different and smaller job.
 7. UI, after the API is proven by test and by hand.
 
 

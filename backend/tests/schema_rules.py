@@ -256,6 +256,71 @@ def _check_password_reset_tokens(row: dict) -> None:
         _fail("prt_user_agent_len")
 
 
+def _check_transfer_batches(row: dict) -> None:
+    """Mirrors 0017. The status must agree with the counts, not merely claim.
+
+    Arithmetic that contradicts itself is how a resumable job fails, so these
+    are the constraints worth having in the stub: a double-counted resume
+    trips them here rather than in production.
+    """
+    if not _matches(row.get("content_hash"), r"^[a-f0-9]{64}$"):
+        _fail("transfer_batches_content_hash_format")
+
+    count = row.get("row_count")
+    if count is None or count <= 0 or count > 1000:
+        _fail("transfer_batches_row_count_sane", f"row_count={count!r}")
+
+    created = row.get("created_count") or 0
+    failed = row.get("failed_count") or 0
+    if created < 0 or failed < 0:
+        _fail("transfer_batches_counts_non_negative")
+    if count is not None and created + failed > count:
+        _fail(
+            "transfer_batches_counts_within_row_count",
+            f"{created}+{failed} > {count}",
+        )
+
+    status = row.get("status", "pending")
+    started, finished = row.get("started_at"), row.get("finished_at")
+
+    if finished is not None and started is None:
+        _fail("transfer_batches_finished_after_started")
+    if status not in ("pending", "processing") and finished is None:
+        _fail("transfer_batches_terminal_is_finished", f"status={status!r}")
+    if status == "completed" and failed != 0:
+        _fail("transfer_batches_completed_has_no_failures")
+    if status == "failed" and created != 0:
+        _fail("transfer_batches_failed_created_nothing")
+    if status == "partially_failed" and not (created > 0 and failed > 0):
+        _fail("transfer_batches_partial_has_both")
+
+
+def _check_transfer_batch_rows(row: dict) -> None:
+    """Mirrors 0017. A row's status and its columns must agree.
+
+    The last one is the invariant a broken resume violates first: a row cannot
+    both have failed and have created a transfer.
+    """
+    number = row.get("row_number")
+    if number is None or number <= 0:
+        _fail("transfer_batch_rows_row_number_positive", f"row_number={number!r}")
+
+    code, detail = row.get("error_code"), row.get("error_detail")
+    if code is not None and len(str(code)) > 64:
+        _fail("transfer_batch_rows_error_code_len")
+    if detail is not None and len(str(detail)) > 500:
+        _fail("transfer_batch_rows_error_detail_len", f"{len(str(detail))} chars")
+
+    status = row.get("status", "pending")
+    if status == "created" and row.get("transfer_id") is None:
+        _fail("transfer_batch_rows_created_has_transfer")
+    if status == "failed" and code is None:
+        _fail("transfer_batch_rows_failed_has_reason")
+    if status == "failed" and row.get("transfer_id") is not None:
+        _fail("transfer_batch_rows_failed_created_nothing")
+
+
+
 _RULES = {
     "password_reset_tokens": _check_password_reset_tokens,
     "company_users": _check_company_users,
@@ -269,6 +334,8 @@ _RULES = {
     "company_api_keys": _check_company_api_keys,
     "consent_tokens": _check_consent_tokens,
     "transfer_documents": _check_transfer_documents,
+    "transfer_batches": _check_transfer_batches,
+    "transfer_batch_rows": _check_transfer_batch_rows,
 }
 
 

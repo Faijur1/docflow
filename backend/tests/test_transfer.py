@@ -140,27 +140,15 @@ class _Query:
         rows = self._store.setdefault(self._table, [])
 
         if self._op == "insert":
-            row = dict(self._payload)
-            row.setdefault("id", str(uuid.uuid4()))
-            row.setdefault("created_at", datetime.now(timezone.utc).isoformat())
-            if self._table == "transfers":
-                row.setdefault("requested_at", row["created_at"])
-                for field in (
-                    "consent_requested_at", "consented_at", "started_at",
-                    "completed_at", "failure_code", "failure_detail",
-                    "idempotency_key",
-                ):
-                    row.setdefault(field, None)
-            if self._table == "transfer_documents":
-                for field in (
-                    "sender_checksum", "receiver_checksum", "sender_size_bytes",
-                    "receiver_size_bytes", "sent_at", "received_at", "failure_code",
-                ):
-                    row.setdefault(field, None)
-                row = self._reconcile(row)
-            enforce_checks(self._table, row)
-            rows.append(row)
-            return _Result([row])
+            # PostgREST accepts a list and inserts every element in one round
+            # trip, which is how a batch persists all its rows at once. Each
+            # one still goes through the same defaults and CHECK rules.
+            if isinstance(self._payload, list):
+                inserted = []
+                for item in self._payload:
+                    inserted.extend(self._insert_one(item, rows))
+                return _Result(inserted)
+            return _Result(self._insert_one(self._payload, rows))
 
         matched = [r for r in rows if self._matches(r)]
 
@@ -182,6 +170,39 @@ class _Query:
                 for row in projected
             ]
         return _Result(projected, count=total if self._want_count else None)
+
+    def _insert_one(self, payload: dict, rows: list) -> list:
+            row = dict(payload)
+            row.setdefault("id", str(uuid.uuid4()))
+            row.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+            if self._table == "transfers":
+                row.setdefault("requested_at", row["created_at"])
+                for field in (
+                    "consent_requested_at", "consented_at", "started_at",
+                    "completed_at", "failure_code", "failure_detail",
+                    "idempotency_key",
+                ):
+                    row.setdefault(field, None)
+            if self._table == "transfer_documents":
+                for field in (
+                    "sender_checksum", "receiver_checksum", "sender_size_bytes",
+                    "receiver_size_bytes", "sent_at", "received_at", "failure_code",
+                ):
+                    row.setdefault(field, None)
+                row = self._reconcile(row)
+            if self._table == "transfer_batches":
+                row.setdefault("status", "pending")
+                row.setdefault("created_count", 0)
+                row.setdefault("failed_count", 0)
+                for field in ("started_at", "finished_at", "created_by"):
+                    row.setdefault(field, None)
+            if self._table == "transfer_batch_rows":
+                row.setdefault("status", "pending")
+                for field in ("transfer_id", "error_code", "error_detail"):
+                    row.setdefault(field, None)
+            enforce_checks(self._table, row)
+            rows.append(row)
+            return [row]
 
 
 class _Result:
