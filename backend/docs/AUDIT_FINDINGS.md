@@ -21,7 +21,49 @@ empty findings list is not mistaken for a finished system.
 | **`CONSENT_PORTAL_URL` / `PASSWORD_RESET_URL`** | Guarded in production | A deployed frontend. Verification alone moves this from "nobody receives the email" to "everybody receives one they cannot act on" |
 | **`COOKIE_DOMAIN`** | Documented, deliberately unguarded | A deployment topology. See below |
 | **Component rendering tests** | Not written | Nothing — `UploadControl` and `CollectControl` need jsdom and a React plugin. The security-relevant logic is covered; this is presentation |
+| **D-4: `service_role` holds DELETE/TRUNCATE everywhere** | Comments claim otherwise; trigger protects `audit_log` | Nothing — see below |
 | **`deactivated` company path has no UI** | Works, unreachable from the console | Nothing. Retiring a company currently needs a script calling `AdminService`. A capability that exists and cannot be reached is how D-3 began |
+
+### D-4 — per-table GRANTs never restricted `service_role` (low)
+
+**Not exploitable today. Worth fixing so the comments stop describing an
+intention as a state.**
+
+Every table migration ends with something like:
+
+```sql
+REVOKE ALL ON public.x FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.x TO service_role;
+-- Deliberately no DELETE: a receipt is a record of something that happened.
+```
+
+The `REVOKE` names three roles and `service_role` is not among them, so the
+`GRANT` is **additive against privileges Supabase already applied at table
+creation**. Checked against `transfers`, `consents`, `transfer_documents` and
+`audit_log`: all four show `DELETE` and `TRUNCATE` for `service_role`.
+
+So the "deliberately no DELETE" comments describe an intention that nothing
+enforces — the same shape as D-1, where `ON DELETE SET NULL` stated something
+the database forbade.
+
+**Why this is low and not higher.** `audit_log` is genuinely append-only: the
+`audit_log_no_mutation` trigger rejects every `UPDATE` and `DELETE` regardless
+of grants, and that is the control actually holding the line. `transfer_documents`
+and `consents` have no such trigger, so a bug or a compromised service key could
+delete receipts or consent records — but a compromised service key can already
+insert and update freely, which is worse.
+
+**Fix, when picked up.** Add `REVOKE DELETE, TRUNCATE ... FROM service_role` to
+the tables that should not have it, exactly as `0017_transfer_batches.sql`
+already does, and verify with `information_schema.role_table_grants` rather than
+by reading the migration. Decide deliberately for each table: the retention
+sweeps legitimately delete `consent_tokens` and `employees_ref`, so those two
+need `DELETE` and should keep it.
+
+Found while writing `0017`, whose own comment made the same false claim before
+the revoke was added.
+
+---
 
 The last two are the only ones that are purely work rather than waiting.
 
