@@ -690,3 +690,101 @@ function filenameFrom(response: Response): string | null {
   const name = match[1].split(/[/\\]/).pop() ?? "";
   return name && name !== "." && name !== ".." ? name : null;
 }
+
+// -----------------------------------------------------------------------------
+// Bulk manifests
+// -----------------------------------------------------------------------------
+
+export interface BatchRow {
+  row_number: number;
+  status: string;
+  transfer_id: string | null;
+  /** How far the created transfer has got. Null if the row never became one. */
+  transfer_status: string | null;
+  error_code: string | null;
+  error_detail: string | null;
+}
+
+export interface BatchAccepted {
+  id: string;
+  status: string;
+  row_count: number;
+  /** Lines that will be attempted. Not a promise that they will succeed. */
+  accepted: number;
+  /** Lines already refused, with a reason each. Final on arrival. */
+  rejected: BatchRow[];
+}
+
+export interface Batch {
+  id: string;
+  status: string;
+  row_count: number;
+  created_count: number;
+  failed_count: number;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  rows: BatchRow[];
+}
+
+export interface BatchConsentResult {
+  requested: number;
+  skipped: number;
+  failed: number;
+  /** Left for later because the hourly consent budget ran out mid-pass. */
+  deferred: number;
+}
+
+/**
+ * Upload a manifest.
+ *
+ * Multipart, so it cannot go through call() for the same reason the document
+ * upload cannot: the browser must write the Content-Type itself, because only
+ * it knows the boundary it generated.
+ *
+ * Answers 202 rather than 201. The rows are persisted; the transfers are
+ * created afterwards, so the caller polls getBatch to watch it finish.
+ */
+export async function uploadManifest(file: File): Promise<BatchAccepted> {
+  if (!API_BASE) throw new PortalError("This portal is not configured correctly.", 0);
+
+  const form = new FormData();
+  form.append("file", file);
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api/v1/transfers/batches`, {
+      method: "POST",
+      body: form,
+      // Only the CSRF header. Content-Type is the browser's to set.
+      headers: { [CSRF_HEADER]: CSRF_VALUE },
+      credentials: "include",
+      cache: "no-store",
+    });
+  } catch {
+    throw unreachable();
+  }
+
+  if (!response.ok) throw await errorFromResponse(response);
+
+  return (await response.json()) as BatchAccepted;
+}
+
+export function getBatch(batchId: string): Promise<Batch> {
+  return call<Batch>(`/api/v1/transfers/batches/${batchId}`);
+}
+
+/**
+ * Ask every employee on the batch for consent.
+ *
+ * THIS SENDS EMAIL AND CANNOT BE TAKEN BACK. One message per employee, to
+ * people who have not been asked before. Callers confirm first.
+ */
+export function requestBatchConsents(
+  batchId: string,
+): Promise<BatchConsentResult> {
+  return call<BatchConsentResult>(
+    `/api/v1/transfers/batches/${batchId}/consent-requests`,
+    { method: "POST" },
+  );
+}

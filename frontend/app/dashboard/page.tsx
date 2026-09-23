@@ -251,12 +251,25 @@ function TransferList({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SectionTitle>Transfers</SectionTitle>
-        <Link
-          href="/dashboard/new"
-          className="inline-flex min-h-[44px] items-center justify-center rounded-md bg-accent px-4 py-2.5 text-[15px] font-medium text-white transition-colors hover:bg-accent-hover"
-        >
-          New transfer request
-        </Link>
+        <div className="flex flex-wrap gap-2">
+          {/*
+            Secondary, deliberately. Uploading a manifest is the less common
+            action and the one with more ways to go wrong, so it sits beside
+            the ordinary path rather than competing with it.
+          */}
+          <Link
+            href="/dashboard/batches/new"
+            className="inline-flex min-h-[44px] items-center justify-center rounded-md border border-line px-4 py-2.5 text-[15px] font-medium transition-colors hover:bg-canvas"
+          >
+            Upload a manifest
+          </Link>
+          <Link
+            href="/dashboard/new"
+            className="inline-flex min-h-[44px] items-center justify-center rounded-md bg-accent px-4 py-2.5 text-[15px] font-medium text-white transition-colors hover:bg-accent-hover"
+          >
+            New transfer request
+          </Link>
+        </div>
       </div>
 
       <nav aria-label="Filter transfers" className="flex flex-wrap gap-2">

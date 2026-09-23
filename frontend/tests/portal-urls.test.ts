@@ -87,6 +87,38 @@ describe("every endpoint is under /api/v1", () => {
     );
   });
 
+  it("the manifest endpoints are prefixed", async () => {
+    const calls = captureFetch({ body: { id: "b", rejected: [] } });
+    const portal = await loadPortal();
+
+    await portal.uploadManifest(
+      new File([new Uint8Array([1])], "m.csv", { type: "text/csv" }),
+    );
+    await portal.getBatch("44444444-4444-4444-4444-444444444444");
+    await portal.requestBatchConsents("44444444-4444-4444-4444-444444444444");
+
+    expect(calls.map((call) => call.url)).toEqual([
+      `${API_BASE}/api/v1/transfers/batches`,
+      `${API_BASE}/api/v1/transfers/batches/44444444-4444-4444-4444-444444444444`,
+      `${API_BASE}/api/v1/transfers/batches/44444444-4444-4444-4444-444444444444/consent-requests`,
+    ]);
+  });
+
+  it("a manifest upload sets no Content-Type either", async () => {
+    const calls = captureFetch({ body: {} });
+    const { uploadManifest } = await loadPortal();
+
+    await uploadManifest(
+      new File([new Uint8Array([1])], "m.csv", { type: "text/csv" }),
+    );
+
+    const headers = calls[0].init.headers as Record<string, string>;
+    expect(Object.keys(headers).map((k) => k.toLowerCase())).not.toContain(
+      "content-type",
+    );
+    expect(calls[0].init.credentials).toBe("include");
+  });
+
   it("the JSON helper's callers are prefixed too", async () => {
     const calls = captureFetch({ body: { company_id: "x" } });
     const portal = await loadPortal();
