@@ -248,7 +248,14 @@ class Settings(BaseSettings):
     # Consent requests across all of one company's transfers. The per-transfer
     # cap protects one employee; this stops a tenant spreading the same abuse
     # across many transfers to reach many employees.
-    RATE_LIMIT_CONSENT_REQUEST_PER_HOUR: int = Field(default=20, ge=1, le=500)
+    # Raised from 20 for bulk. One manifest of BULK_MAX_ROWS employees is one
+    # email each, and 20 would have made a full batch take three hours.
+    #
+    # Bulk spends THIS budget, one unit per email, rather than a separate
+    # allowance of its own - which would have made it a way around the limit
+    # instead of a use of it. The durable per-transfer budget that protects an
+    # individual employee from repeated requests is untouched.
+    RATE_LIMIT_CONSENT_REQUEST_PER_HOUR: int = Field(default=60, ge=1, le=500)
 
     # --- Transfer endpoints, all keyed by the authenticated company ---
     #

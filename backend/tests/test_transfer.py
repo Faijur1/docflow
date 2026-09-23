@@ -47,6 +47,7 @@ class _Query:
         self._table = table
         self._filters: list[tuple[str, object]] = []
         self._in: list[tuple[str, set]] = []
+        self._ranges: list[tuple[str, str, str]] = []
         self._or: list[tuple[str, str]] = []
         self._ilike: tuple[str, str] | None = None
         self._op = "select"
@@ -99,6 +100,24 @@ class _Query:
             self._or.append((column, value))
         return self
 
+    def gte(self, column: str, value):
+        """Lower bound, as PostgREST's gte.
+
+        Used by the durable per-transfer consent budget, which counts tokens
+        issued inside a window. Comparing as strings is correct for the ISO
+        timestamps this codebase stores, which sort lexically.
+        """
+        self._ranges.append((column, value, "gte"))
+        return self
+
+    def lte(self, column: str, value):
+        self._ranges.append((column, value, "lte"))
+        return self
+
+    def lt(self, column: str, value):
+        self._ranges.append((column, value, "lt"))
+        return self
+
     def ilike(self, column: str, pattern: str):
         self._ilike = (column, pattern)
         return self
@@ -110,6 +129,16 @@ class _Query:
         return self
 
     def _matches(self, row: dict) -> bool:
+        for column, bound, op in self._ranges:
+            actual = row.get(column)
+            if actual is None:
+                return False
+            if op == "gte" and not str(actual) >= str(bound):
+                return False
+            if op == "lte" and not str(actual) <= str(bound):
+                return False
+            if op == "lt" and not str(actual) < str(bound):
+                return False
         if not all(row.get(c) == v for c, v in self._filters):
             return False
         if not all(str(row.get(c)) in v for c, v in self._in):

@@ -256,3 +256,144 @@ def test_an_unverified_company_cannot_upload(stub) -> None:
         assert response.status_code == 403
     finally:
         app.dependency_overrides.clear()
+
+
+# -----------------------------------------------------------------------------
+# Bulk consent
+# -----------------------------------------------------------------------------
+
+
+def _consent(api: TestClient, batch_id: str):
+    return api.post(f"/api/v1/transfers/batches/{batch_id}/consent-requests")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_limiters():
+    """Limiters are module-level singletons; one test must not spend another's
+    budget."""
+    from app.core.rate_limit import reset_all_limiters
+
+    reset_all_limiters()
+    yield
+    reset_all_limiters()
+
+
+def test_consent_is_requested_once_per_employee(client, stub) -> None:
+    api = client()
+    batch_id = upload(api, manifest(row(), row(email="ravi@example.com"))).json()["id"]
+
+    response = _consent(api, batch_id)
+
+    assert response.status_code == 202, response.text
+    assert response.json()["requested"] == 2
+    assert len(stub.store["consent_tokens"]) == 2
+
+
+def test_a_second_pass_does_not_email_anyone_twice(client, stub) -> None:
+    """Re-asking one person is a deliberate act on the per-transfer endpoint,
+    where the durable budget stands between them and repeated mail. A second
+    pass over a batch must not do it fifty times by accident."""
+    api = client()
+    batch_id = upload(api, manifest(row(), row(email="ravi@example.com"))).json()["id"]
+
+    _consent(api, batch_id)
+    second = _consent(api, batch_id).json()
+
+    assert second["requested"] == 0
+    assert second["skipped"] == 2
+    assert len(stub.store["consent_tokens"]) == 2
+
+
+def test_bulk_spends_the_same_budget_as_the_ordinary_endpoint(client, stub) -> None:
+    """The property that stops this being a bypass.
+
+    A separate allowance for bulk would be the H-2 harm with an extra step in
+    front: one company able to send far more mail to employees than the
+    interactive limit permits, simply by uploading a file.
+    """
+    from app.api.v1.consent import limit_consent_requests
+
+    api = client()
+    batch_id = upload(
+        api, manifest(row(), row(email="ravi@example.com"), row(email="sara@example.com"))
+    ).json()["id"]
+
+    limiter = limit_consent_requests.limiter
+    key = f"{limit_consent_requests.bucket}:{NEW_CO}"
+    before = limiter._buckets.get(key)
+    assert before is None or before.count == 0
+
+    _consent(api, batch_id)
+
+    after = limiter._buckets[key]
+    assert after.count == 3, "each email must cost one unit of the shared budget"
+
+
+def test_when_the_budget_runs_out_the_rest_are_left_for_later(client, stub) -> None:
+    """Untouched and reported, not failed.
+
+    An employee who was never emailed has not had anything go wrong; the
+    operator calls again in the next window. Folding them into failures would
+    invite a re-upload, which is how people get emailed twice.
+    """
+    from app.api.v1.consent import limit_consent_requests
+
+    api = client()
+    batch_id = upload(
+        api, manifest(row(), row(email="ravi@example.com"), row(email="sara@example.com"))
+    ).json()["id"]
+
+    # Spend all but one unit of the company's hourly consent budget.
+    limiter = limit_consent_requests.limiter
+    key = f"{limit_consent_requests.bucket}:{NEW_CO}"
+    for _ in range(limiter.limit - 1):
+        limiter.check(key)
+
+    summary = _consent(api, batch_id).json()
+
+    assert summary["requested"] == 1
+    assert summary["deferred"] == 2
+    assert summary["failed"] == 0
+    assert len(stub.store["consent_tokens"]) == 1
+
+
+def test_rows_that_never_became_transfers_are_not_emailed(client, stub) -> None:
+    api = client()
+    batch_id = upload(api, manifest(row(), row(email="not-an-address"))).json()["id"]
+
+    summary = _consent(api, batch_id).json()
+
+    assert summary["requested"] == 1
+    assert len(stub.store["consent_tokens"]) == 1
+
+
+def test_another_company_cannot_send_a_batchs_consent_requests(client, stub) -> None:
+    api = client()
+    batch_id = upload(api, manifest(row())).json()["id"]
+
+    other = client(company_id=OLD_CO)
+    response = _consent(other, batch_id)
+
+    # 404, not 403: a refusal that confirms the batch exists is one that leaks.
+    #
+    # Worth being precise about what this protects. The releasing company IS a
+    # party to those transfers and could request consent on each individually -
+    # create_consent_request permits that. What it may not do is address a
+    # batch belonging to someone else and drive all fifty at once.
+    assert response.status_code == 404
+    assert not stub.store.get("consent_tokens")
+
+
+def test_the_batch_view_shows_where_each_transfer_has_got_to(client) -> None:
+    """Fifty transfers waiting on fifty consent decisions is the state an
+    operator actually needs to see."""
+    api = client()
+    batch_id = upload(api, manifest(row())).json()["id"]
+
+    before = api.get(f"/api/v1/transfers/batches/{batch_id}").json()
+    assert before["rows"][0]["transfer_status"] == "requested"
+
+    _consent(api, batch_id)
+
+    after = api.get(f"/api/v1/transfers/batches/{batch_id}").json()
+    assert after["rows"][0]["transfer_status"] == "consent_pending"

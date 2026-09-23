@@ -37,6 +37,7 @@ from app.core.file_types import ACCEPTED_DESCRIPTION
 from app.schemas.consent import DocumentType
 from app.schemas.transfer import (
     BatchAcceptedResponse,
+    BatchConsentResponse,
     BatchPublic,
     BatchRowPublic,
     CompanyDirectoryEntry,
@@ -50,6 +51,7 @@ from app.schemas.transfer import (
 )
 from app.services.audit_service import AuditService
 from app.services.connectors import HRSystemConnector, get_connector
+from app.api.v1.consent import ConsentDep, limit_consent_requests
 from app.services.batch_manifest import ManifestError, parse_manifest
 from app.services.batch_service import BatchService
 from app.services.transfer_service import DocumentTooLargeError, TransferService
@@ -384,6 +386,59 @@ def create_batch(
             for error in parsed.errors
         ],
     )
+
+
+@router.post(
+    "/batches/{batch_id}/consent-requests",
+    response_model=BatchConsentResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Ask every employee on a batch for consent",
+    dependencies=[Depends(limit_bulk_batch), Depends(require_verified_company)],
+)
+def request_batch_consents(
+    batch_id: UUID,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("consents:write"))],
+    service: BatchDep,
+    consents: ConsentDep,
+) -> BatchConsentResponse:
+    """One email per employee, for every row that has not been asked yet.
+
+    SEPARATE FROM UPLOADING, DELIBERATELY
+    -------------------------------------
+    This is where the irreversible outward effect happens. A wrong manifest
+    that created fifty transfers is a cleanup; a wrong manifest that emailed
+    fifty employees is not retractable. So an operator uploads, checks what
+    they got, and then sends.
+
+    IT SPENDS THE SAME BUDGET AS THE ORDINARY ENDPOINT
+    --------------------------------------------------
+    One unit per email, against the per-company consent bucket that
+    POST /consent/requests uses. Giving bulk its own allowance would make it a
+    way around that limit rather than a use of it, which is the H-2 harm with
+    an extra step in front.
+
+    The per-transfer budget is untouched. That one is counted durably in the
+    database and protects an individual employee from repeated requests; bulk
+    gives no reason to weaken it, and this endpoint cannot, because it only
+    ever asks each transfer once.
+    """
+    limiter = limit_consent_requests.limiter
+    key = f"{limit_consent_requests.bucket}:{context.company_id}"
+
+    def reserve() -> bool:
+        allowed, _retry_after = limiter.check(key)
+        return allowed
+
+    summary = service.request_consents(
+        batch_id=str(batch_id),
+        company_id=context.company_id,
+        consents=consents,
+        reserve=reserve,
+        actor_id=context.actor_id,
+        request_id=_request_id(request),
+    )
+    return BatchConsentResponse(**summary)
 
 
 @router.get(

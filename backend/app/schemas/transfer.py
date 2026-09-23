@@ -203,6 +203,9 @@ class BatchRowPublic(BaseModel):
     row_number: int
     status: str
     transfer_id: UUID | None = None
+    # How far the created transfer has got: awaiting consent, consented,
+    # in progress. Null for a row that never became one.
+    transfer_status: str | None = None
     error_code: str | None = None
     error_detail: str | None = None
 
@@ -221,6 +224,23 @@ class BatchPublic(BaseModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     rows: list[BatchRowPublic] = Field(default_factory=list)
+
+
+class BatchConsentResponse(BaseModel):
+    """What one consent pass over a batch did.
+
+    Counts, not a list of people. `deferred` is the number left because the
+    company's hourly consent budget ran out mid-pass - they are untouched and
+    a later call picks them up, which is why it is reported rather than
+    folded into failures.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    requested: int
+    skipped: int
+    failed: int
+    deferred: int
 
 
 class BatchAcceptedResponse(BaseModel):

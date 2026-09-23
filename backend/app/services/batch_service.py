@@ -263,6 +263,157 @@ class BatchService:
         ).eq("batch_id", batch_id).eq("row_number", row_number).execute()
 
     # =========================================================================
+    # Consent
+    # =========================================================================
+
+    def request_consents(
+        self,
+        *,
+        batch_id: str,
+        company_id: UUID,
+        consents,
+        reserve,
+        actor_id: UUID | None = None,
+        request_id: str | None = None,
+    ) -> dict:
+        """Ask every employee on this batch for consent. One email each.
+
+        DPDP consent is specific, informed and individual, so a batch of fifty
+        is fifty separate decisions - each of which may be refused or narrowed.
+        There is no bulk consent and this does not invent one; it saves the
+        operator fifty clicks, nothing more.
+
+        ONLY TRANSFERS THAT HAVE NEVER BEEN ASKED
+        -----------------------------------------
+        Rows whose transfer has already moved past 'requested' are skipped. A
+        second pass over a batch must not re-send to people who already have a
+        live request: re-asking one person is a deliberate act and belongs on
+        the per-transfer endpoint, where the durable per-transfer budget is the
+        thing standing between an employee and repeated mail.
+
+        `reserve` returns False when the company's hourly consent budget is
+        spent. Bulk consumes THE SAME budget as the interactive endpoint, one
+        unit per email - a separate allowance would make this a way around the
+        limit rather than a use of it. When it runs out the remainder are left
+        untouched and reported, so the operator calls again in the next window
+        rather than discovering silence.
+        """
+        # The batch must belong to the caller, checked before anything is sent.
+        #
+        # create_consent_request refuses a company that is not a party to the
+        # transfer, so this is not the only thing standing between a stranger
+        # and an employee's inbox - but it is the one that stops a company
+        # addressing a batch that is not theirs. Without it, the releasing
+        # company named on a manifest could drive the receiving company's whole
+        # batch, which is nobody's intent and is not how the batch is scoped
+        # anywhere else.
+        self._assert_owner(batch_id, company_id)
+
+        rows = (
+            self._db.table("transfer_batch_rows")
+            .select("row_number,transfer_id")
+            .eq("batch_id", batch_id)
+            .eq("status", "created")
+            .order("row_number")
+            .execute()
+        ).data
+
+        statuses = self._transfer_statuses([r["transfer_id"] for r in rows])
+
+        requested = skipped = failed = deferred = 0
+        budget_spent = False
+
+        for row in rows:
+            transfer_id = row["transfer_id"]
+
+            if statuses.get(transfer_id) != "requested":
+                skipped += 1
+                continue
+
+            if budget_spent or not reserve():
+                budget_spent = True
+                deferred += 1
+                continue
+
+            try:
+                consents.create_consent_request(
+                    transfer_id=UUID(transfer_id),
+                    requesting_company_id=company_id,
+                    actor_id=actor_id,
+                    request_id=request_id,
+                )
+                requested += 1
+            except DocFlowError as exc:
+                # One employee's request failing must not stop the rest. The
+                # reason is logged against the transfer, not the person.
+                logger.info(
+                    "Consent request refused for transfer %s in batch %s: %s",
+                    transfer_id,
+                    batch_id,
+                    type(exc).__name__,
+                )
+                failed += 1
+            except Exception:
+                logger.exception(
+                    "Unexpected failure requesting consent for transfer %s",
+                    transfer_id,
+                )
+                failed += 1
+
+        summary = {
+            "requested": requested,
+            "skipped": skipped,
+            "failed": failed,
+            "deferred": deferred,
+        }
+
+        self._audit.record(
+            actor_type="company_user" if actor_id else "api_client",
+            actor_id=actor_id,
+            action="batch.consent_requested",
+            entity_type="transfer_batch",
+            entity_id=batch_id,
+            company_id=company_id,
+            request_id=request_id,
+            metadata=summary,
+        )
+
+        logger.info("Batch %s consent pass: %s", batch_id, summary)
+        return summary
+
+    def _assert_owner(self, batch_id: str, company_id: UUID) -> None:
+        """Same answer as a missing batch: 404, never 403."""
+        from app.core.exceptions import NotFoundError
+
+        rows = (
+            self._db.table("transfer_batches")
+            .select("id")
+            .eq("id", batch_id)
+            .eq("company_id", str(company_id))
+            .limit(1)
+            .execute()
+        ).data
+        if not rows:
+            logger.warning(
+                "Company %s attempted to drive batch %s it does not own",
+                company_id,
+                batch_id,
+            )
+            raise NotFoundError("Batch not found.")
+
+    def _transfer_statuses(self, transfer_ids: list) -> dict:
+        wanted = [tid for tid in transfer_ids if tid]
+        if not wanted:
+            return {}
+        rows = (
+            self._db.table("transfers")
+            .select("id,status")
+            .in_("id", wanted)
+            .execute()
+        ).data
+        return {row["id"]: row["status"] for row in rows}
+
+    # =========================================================================
     # Internals
     # =========================================================================
 
@@ -410,13 +561,23 @@ class BatchService:
             "started_at": batch.get("started_at"),
             "finished_at": batch.get("finished_at"),
         }
-        public["rows"] = (
+        rows = (
             self._db.table("transfer_batch_rows")
             .select("row_number,status,transfer_id,error_code,error_detail")
             .eq("batch_id", str(batch_id))
             .order("row_number")
             .execute()
         ).data
+
+        # Where each created transfer has got to. Without it the batch view
+        # answers "did the row become a transfer" and stops - which is the
+        # least interesting question once fifty of them are waiting on fifty
+        # separate consent decisions.
+        statuses = self._transfer_statuses([r["transfer_id"] for r in rows])
+        for row in rows:
+            row["transfer_status"] = statuses.get(row["transfer_id"])
+
+        public["rows"] = rows
         return public
 
     @staticmethod
