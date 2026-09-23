@@ -10,7 +10,18 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Path, Query, Request, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Path,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from starlette.background import BackgroundTask
 
 from app.api.deps import (
@@ -25,6 +36,9 @@ from app.core.config import settings
 from app.core.file_types import ACCEPTED_DESCRIPTION
 from app.schemas.consent import DocumentType
 from app.schemas.transfer import (
+    BatchAcceptedResponse,
+    BatchPublic,
+    BatchRowPublic,
     CompanyDirectoryEntry,
     DocumentUploadResponse,
     DocumentReceiptBatch,
@@ -36,6 +50,8 @@ from app.schemas.transfer import (
 )
 from app.services.audit_service import AuditService
 from app.services.connectors import HRSystemConnector, get_connector
+from app.services.batch_manifest import ManifestError, parse_manifest
+from app.services.batch_service import BatchService
 from app.services.transfer_service import DocumentTooLargeError, TransferService
 
 # NOTE ON `def` RATHER THAN `async def`
@@ -80,6 +96,13 @@ limit_transfer_read = RateLimitByCompany(
 
 
 
+limit_bulk_batch = RateLimitByCompany(
+    limit=settings.RATE_LIMIT_BULK_BATCH_PER_HOUR,
+    window_seconds=3600,
+    bucket="bulk_batch",
+)
+
+
 def get_transfer_service(
     db: Annotated[object, Depends(get_db_client)],
     audit: Annotated[AuditService, Depends(get_audit_service)],
@@ -89,6 +112,17 @@ def get_transfer_service(
 
 
 TransferDep = Annotated[TransferService, Depends(get_transfer_service)]
+
+
+def get_batch_service(
+    db: Annotated[object, Depends(get_db_client)],
+    audit: Annotated[AuditService, Depends(get_audit_service)],
+    transfers: TransferDep,
+) -> BatchService:
+    return BatchService(db, audit, transfers)
+
+
+BatchDep = Annotated[BatchService, Depends(get_batch_service)]
 
 
 def _request_id(request: Request) -> str | None:
@@ -236,7 +270,9 @@ def start_transfer(
     )
 
 
-def _read_capped(upload: UploadFile) -> bytes:
+def _read_capped(
+    upload: UploadFile, *, limit: int | None = None, on_exceeded=None
+) -> bytes:
     """Read an upload, refusing to buffer more than the configured ceiling.
 
     Read in chunks rather than with .read(): a single read of an oversized body
@@ -247,7 +283,7 @@ def _read_capped(upload: UploadFile) -> bytes:
     Starlette spools large uploads to a temporary file, and the file object is
     what a `def` handler can read without awaiting.
     """
-    limit = settings.UPLOAD_MAX_BYTES
+    limit = settings.UPLOAD_MAX_BYTES if limit is None else limit
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -256,11 +292,118 @@ def _read_capped(upload: UploadFile) -> bytes:
             break
         total += len(chunk)
         if total > limit:
+            # The caller says what "too large" means here. A manifest that is
+            # too big is a malformed request, not an oversized document, and
+            # reporting it as a 413 about a document would be misleading.
+            if on_exceeded is not None:
+                raise on_exceeded(limit)
             raise DocumentTooLargeError(
                 f"That document exceeds the {limit} byte limit."
             )
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+@router.post(
+    "/batches",
+    response_model=BatchAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Create many transfer requests from a CSV manifest",
+    dependencies=[Depends(limit_bulk_batch), Depends(require_verified_company)],
+)
+def create_batch(
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    service: BatchDep,
+    file: Annotated[UploadFile, File(description="UTF-8 CSV manifest")],
+    background: BackgroundTasks,
+) -> BatchAcceptedResponse:
+    """Upload a manifest of people hired and where they came from.
+
+    202, NOT 201, AND THE DIFFERENCE IS THE POINT
+    ---------------------------------------------
+    The rows are persisted before this returns; the transfers are not. Creating
+    fifty takes tens of seconds - measured at roughly 36 at the median round
+    trip - which is too long to hold a request open and long enough that a
+    platform timeout would leave rows half created. So the work is accepted
+    here and done in the background, and the caller polls GET /batches/{id}.
+
+    What IS final on return are the rows rejected at validation. An operator
+    who uploaded a file with a bad address should learn that immediately rather
+    than by polling, so those come back in the response.
+
+    NO CONSENT IS REQUESTED BY THIS ENDPOINT
+    ----------------------------------------
+    Creating a transfer emails nobody. Consent is a separate, explicit call, so
+    that a manifest uploaded by mistake is a cleanup rather than fifty
+    employees who cannot be un-emailed.
+    """
+    raw = _read_capped(
+        file,
+        limit=settings.BULK_MAX_BYTES,
+        on_exceeded=lambda limit: ManifestError(
+            f"That manifest is larger than {limit} bytes."
+        ),
+    )
+
+    # Raises ManifestError (400) for a file that is not a manifest at all;
+    # per-row problems come back as errors rather than an exception.
+    parsed = parse_manifest(raw, receiving_company_id=context.company_id)
+
+    batch = service.create_or_resume(
+        parsed=parsed,
+        company_id=context.company_id,
+        actor_id=context.actor_id,
+        request_id=_request_id(request),
+    )
+
+    # After the response is delivered, exactly as document release is. The
+    # parsed rows are held in the closure rather than in the database: they
+    # carry the employees' details, and the batch tables are built not to.
+    background.add_task(
+        service.process,
+        batch=batch,
+        parsed=parsed,
+        company_id=context.company_id,
+        actor_id=context.actor_id,
+        request_id=_request_id(request),
+    )
+
+    return BatchAcceptedResponse(
+        id=batch["id"],
+        status=batch["status"],
+        row_count=batch["row_count"],
+        accepted=len(parsed.rows),
+        rejected=[
+            BatchRowPublic(
+                row_number=error.row_number,
+                status="failed",
+                error_code=error.code,
+                error_detail=error.detail,
+            )
+            for error in parsed.errors
+        ],
+    )
+
+
+@router.get(
+    "/batches/{batch_id}",
+    response_model=BatchPublic,
+    summary="Progress and per-row outcome of a manifest",
+    dependencies=[Depends(limit_transfer_read), Depends(require_verified_company)],
+)
+def get_batch(
+    batch_id: UUID,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
+    service: BatchDep,
+) -> BatchPublic:
+    """What happened to each line, for the company that uploaded it.
+
+    A batch belonging to another company is reported as missing rather than
+    forbidden, for the same reason a transfer is: a 403 would confirm it
+    exists.
+    """
+    return BatchPublic(**service.get_batch(batch_id=batch_id, company_id=context.company_id))
 
 
 @router.post(

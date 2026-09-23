@@ -134,6 +134,10 @@ class Settings(BaseSettings):
     # measured against: create_transfer is ~5 round trips per row, so 50 rows
     # is roughly 36 seconds at the median round trip observed.
     BULK_MAX_ROWS: int = Field(default=50, ge=1, le=1000)
+    # Batches per company per hour. Small, because it multiplies: this times
+    # BULK_MAX_ROWS is the real ceiling on transfers created through manifests,
+    # and the interactive transfer_create budget does not bound it.
+    RATE_LIMIT_BULK_BATCH_PER_HOUR: int = Field(default=6, ge=1, le=100)
     # 50 rows of this shape is a few kilobytes. A quarter of a megabyte is
     # already far beyond anything legitimate, so the byte cap exists to stop a
     # parser being handed something enormous, not to bound real manifests.

@@ -190,6 +190,59 @@ class TransferPublic(BaseModel):
     documents: list[TransferDocumentPublic] = Field(default_factory=list)
 
 
+class BatchRowPublic(BaseModel):
+    """One manifest line's outcome.
+
+    Carries a row number and a result, never the employee. The operator
+    resolves the number against the file they uploaded, which they have and
+    the platform deliberately does not.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    row_number: int
+    status: str
+    transfer_id: UUID | None = None
+    error_code: str | None = None
+    error_detail: str | None = None
+
+
+class BatchPublic(BaseModel):
+    """A manifest upload: counts, status, and what each line did."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    status: str
+    row_count: int
+    created_count: int
+    failed_count: int
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    rows: list[BatchRowPublic] = Field(default_factory=list)
+
+
+class BatchAcceptedResponse(BaseModel):
+    """Returned the moment a manifest is accepted, before it is processed.
+
+    Processing takes tens of seconds for a full batch, so the request returns
+    as soon as the rows are persisted. Rows rejected at validation are already
+    final and are reported here, because an operator who uploaded a bad file
+    should not have to poll to discover it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    status: str
+    row_count: int
+    # Lines that will be attempted. Not a promise that they will succeed.
+    accepted: int
+    # Lines already refused, with the reason for each.
+    rejected: list[BatchRowPublic] = Field(default_factory=list)
+
+
 class TransferListResponse(BaseModel):
     transfers: list[TransferPublic]
     total: int

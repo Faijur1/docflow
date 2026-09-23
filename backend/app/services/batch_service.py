@@ -396,14 +396,28 @@ class BatchService:
             raise NotFoundError("Batch not found.")
 
         batch = rows[0]
-        batch["rows"] = (
+        # An explicit shape, not the raw row. content_hash identifies the
+        # uploaded file and created_by names a user; neither is the caller's
+        # business, and the response model forbidding extras would reject them
+        # anyway - which is the schema telling us not to spread rows into it.
+        public = {
+            "id": batch["id"],
+            "status": batch["status"],
+            "row_count": batch["row_count"],
+            "created_count": batch["created_count"],
+            "failed_count": batch["failed_count"],
+            "created_at": batch["created_at"],
+            "started_at": batch.get("started_at"),
+            "finished_at": batch.get("finished_at"),
+        }
+        public["rows"] = (
             self._db.table("transfer_batch_rows")
             .select("row_number,status,transfer_id,error_code,error_detail")
             .eq("batch_id", str(batch_id))
             .order("row_number")
             .execute()
         ).data
-        return batch
+        return public
 
     @staticmethod
     def _now() -> str:
