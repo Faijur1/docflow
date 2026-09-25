@@ -43,7 +43,13 @@ class CompanyReview(BaseModel):
     gstin: str | None = None
     contact_email: str
     contact_phone: str | None = None
+    # What the registrant's own address was on. A claim, and the reviewer's
+    # first check: a corporate domain claimed from a free-provider address is
+    # the shape this pair exists to make visible.
+    claimed_domain: str | None = None
+    # Set only once control is established. Null means unproven.
     verified_domain: str | None = None
+    domain_verified_at: datetime | None = None
     status: str
     status_reason: str | None = None
     verified_at: datetime | None = None

@@ -17,6 +17,7 @@ from supabase import Client
 
 from app.core.config import settings
 from app.core.exceptions import DocFlowError, NotFoundError
+from app.core.email_domains import domain_of
 from app.core.hashing import (
     generate_api_key,
     parse_api_key,
@@ -109,7 +110,14 @@ class AuthService:
             "cin": payload.cin,
             "pan": payload.pan,
             "gstin": payload.gstin,
-            "verified_domain": payload.verified_domain,
+            # Derived from the person signing up, never taken as its own
+            # field. A separate input is what allowed a registration from a
+            # free-provider address to assert a corporate domain and have it
+            # stored in a column called "verified".
+            #
+            # This is a CLAIM. verified_domain stays null until something
+            # actually establishes control.
+            "claimed_domain": domain_of(payload.owner.email),
             "status": "pending_verification",
         }
 

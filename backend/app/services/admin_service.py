@@ -78,7 +78,8 @@ class AdminService:
         """
         query = self._db.table("companies").select(
             "id,legal_name,cin,pan,gstin,contact_email,contact_phone,"
-            "verified_domain,status,status_reason,verified_at,created_at",
+            "verified_domain,claimed_domain,domain_verified_at,status,status_reason,"
+            "verified_at,created_at",
             count="exact",
         )
         if status:

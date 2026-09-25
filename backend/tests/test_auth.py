@@ -768,3 +768,125 @@ def test_duplicate_owner_email_gives_the_same_message_as_a_company_clash(
         )
 
     assert "already registered" in str(owner_clash.value)
+
+
+# -----------------------------------------------------------------------------
+# A claimed domain is not a verified one
+# -----------------------------------------------------------------------------
+
+
+def test_registration_derives_the_claim_from_the_owners_address(
+    service: AuthService, db: StubClient
+) -> None:
+    """The registrant's own address is the only source for the claim.
+
+    Taking the domain as its own field is what let a registration from a free
+    provider assert a corporate domain and have it stored in a column named
+    "verified".
+    """
+    company, _key, _plain, _owner = service.register_company(
+        CompanyRegistrationRequest(
+            legal_name="Acme Pvt Ltd",
+            contact_email="accounts@acme.example",
+            owner={
+                "full_name": "Owner Person",
+                "email": "hr@acme.example",
+                "password": OWNER_PASSWORD,
+            },
+        )
+    )
+
+    assert company["claimed_domain"] == "acme.example"
+
+
+def test_registration_never_sets_a_verified_domain(
+    service: AuthService, db: StubClient
+) -> None:
+    """Nothing about signing up establishes control of a domain.
+
+    Null here means unproven, and the directory's domain lookup finding
+    nothing is the correct consequence rather than a regression.
+    """
+    company, _key, _plain, _owner = _register(service, "Acme", "hr@acme.example")
+
+    assert company.get("verified_domain") is None
+    assert company.get("domain_verified_at") is None
+
+
+def test_a_free_provider_registration_claims_the_free_provider(
+    service: AuthService, db: StubClient
+) -> None:
+    """The claim describes where they can receive mail, not who they are.
+
+    This is the case the old field made invisible: the company may well be
+    real, and the evidence for that is documents rather than a domain.
+    """
+    company, _key, _plain, _owner = service.register_company(
+        CompanyRegistrationRequest(
+            legal_name="Small Co",
+            contact_email="smallco@gmail.com",
+            owner={
+                "full_name": "Owner Person",
+                "email": "smallco.owner@gmail.com",
+                "password": OWNER_PASSWORD,
+            },
+        )
+    )
+
+    assert company["claimed_domain"] == "gmail.com"
+    assert company.get("verified_domain") is None
+
+
+def test_the_api_no_longer_accepts_a_domain_at_registration(
+    client: TestClient,
+) -> None:
+    """The payload forbids extras, so a client sending it is told, not ignored.
+
+    Being ignored silently would be worse: the caller would believe they had
+    set something.
+    """
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "legal_name": "Acme Pvt Ltd",
+            "contact_email": "hr@acme.example",
+            "verified_domain": "someone-elses-domain.example",
+            "owner": {
+                "full_name": "Owner Person",
+                "email": "owner@acme.example",
+                "password": OWNER_PASSWORD,
+            },
+        },
+    )
+
+    assert response.status_code == 422
+
+
+# -----------------------------------------------------------------------------
+# domain_of
+# -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "address,expected",
+    [
+        ("hr@acme.example", "acme.example"),
+        ("HR@ACME.EXAMPLE", "acme.example"),
+        ("hr@www.acme.example", "acme.example"),
+        ("hr@acme.example.", "acme.example"),
+        ("hr@mail.corp.acme.example", "mail.corp.acme.example"),
+        ("first.last+tag@acme.example", "acme.example"),
+    ],
+)
+def test_domain_of_normalises(address: str, expected: str) -> None:
+    from app.core.email_domains import domain_of
+
+    assert domain_of(address) == expected
+
+
+@pytest.mark.parametrize("address", ["", "no-at-sign", "hr@", "hr@localhost", "hr@..."])
+def test_domain_of_returns_none_rather_than_raising(address: str) -> None:
+    """A registration must not fail on a value that is only ever advisory."""
+    from app.core.email_domains import domain_of
+
+    assert domain_of(address) is None

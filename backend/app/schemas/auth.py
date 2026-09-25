@@ -96,7 +96,6 @@ class CompanyRegistrationRequest(BaseModel):
     cin: Annotated[str | None, Field(default=None)]
     pan: Annotated[str | None, Field(default=None)]
     gstin: Annotated[str | None, Field(default=None)]
-    verified_domain: Annotated[str | None, Field(default=None, max_length=253)]
 
     # The first user of this company, created with the 'owner' role.
     owner: OwnerAccountInput
@@ -142,15 +141,6 @@ class CompanyRegistrationRequest(BaseModel):
             raise ValueError("GSTIN must be 15 characters, starting with 2 digits")
         return value
 
-    @field_validator("verified_domain")
-    @classmethod
-    def _validate_domain(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        lowered = value.lower().removeprefix("www.")
-        if not _DOMAIN_RE.match(lowered):
-            raise ValueError("Domain must look like example.com")
-        return lowered
 
 
 class CompanyPublic(BaseModel):
