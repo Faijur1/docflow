@@ -9,6 +9,8 @@ decided the same way the database decides it.
 from __future__ import annotations
 
 import uuid
+
+from postgrest.exceptions import APIError
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -41,6 +43,50 @@ from app.services.transfer_service import (
 # -----------------------------------------------------------------------------
 
 
+
+# Unique indexes the database actually has, as key functions over a row.
+#
+# Modelled here for the same reason schema_rules models CHECK constraints: a
+# service that relies on the database to refuse a duplicate has no coverage at
+# all if the stub accepts one, and the test passes against code that would fail
+# in production.
+#
+# A key function returning None means the index does not apply to that row -
+# a partial index, in other words.
+_UNIQUE_INDEXES: dict[str, list] = {
+    "company_locations": [
+        # (company_id, lower(name)) - the constraint routing depends on.
+        lambda r: ("name", r.get("company_id"), (r.get("name") or "").strip().lower()),
+        # (company_id, lower(code)) WHERE code IS NOT NULL
+        lambda r: (
+            ("code", r.get("company_id"), r["code"].strip().lower())
+            if r.get("code")
+            else None
+        ),
+    ],
+}
+
+
+def _assert_unique(table: str, row: dict, rows: list, *, replacing: dict | None = None) -> None:
+    """Raise the same error PostgREST returns, so callers can catch it."""
+    for key_of in _UNIQUE_INDEXES.get(table, []):
+        key = key_of(row)
+        if key is None:
+            continue
+        for other in rows:
+            if other is replacing:
+                continue
+            if key_of(other) == key:
+                raise APIError(
+                    {
+                        "message": f"duplicate key value violates unique constraint on {table}",
+                        "code": "23505",
+                        "hint": None,
+                        "details": None,
+                    }
+                )
+
+
 class _Query:
     def __init__(self, store: dict, table: str) -> None:
         self._store = store
@@ -48,6 +94,7 @@ class _Query:
         self._filters: list[tuple[str, object]] = []
         self._in: list[tuple[str, set]] = []
         self._ranges: list[tuple[str, str, str]] = []
+        self._order: tuple[str, bool] | None = None
         self._or: list[tuple[str, str]] = []
         self._ilike: tuple[str, str] | None = None
         self._op = "select"
@@ -122,7 +169,15 @@ class _Query:
         self._ilike = (column, pattern)
         return self
 
-    def order(self, *_a, **_k):
+    def order(self, column: str = None, *, desc: bool = False, **_k):
+        """Sort, as PostgREST does.
+
+        Previously a no-op, which meant a test asserting on order was really
+        asserting on insertion sequence - and passed against a service that
+        never sorted at all.
+        """
+        if column:
+            self._order = (column, desc)
         return self
 
     def limit(self, *_a, **_k):
@@ -183,10 +238,21 @@ class _Query:
 
         if self._op == "update":
             for row in matched:
+                merged = {**row, **self._payload}
+                _assert_unique(self._table, merged, rows, replacing=row)
                 row.update(self._payload)
                 if self._table == "transfer_documents":
                     self._reconcile(row)
             return _Result(matched)
+
+        if self._order is not None:
+            column, desc = self._order
+            # None sorts last either way, as it would with NULLS LAST.
+            matched = sorted(
+                matched,
+                key=lambda row: (row.get(column) is None, row.get(column) or ""),
+                reverse=desc,
+            )
 
         total = len(matched)
         projected = [dict(r) for r in matched]
@@ -230,6 +296,7 @@ class _Query:
                 for field in ("transfer_id", "error_code", "error_detail"):
                     row.setdefault(field, None)
             enforce_checks(self._table, row)
+            _assert_unique(self._table, row, rows)
             rows.append(row)
             return [row]
 

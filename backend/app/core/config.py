@@ -128,6 +128,13 @@ class Settings(BaseSettings):
     # Delivery grants are bearer capabilities for real documents, so they are
     # deliberately short-lived. Long enough for a batch job to pick one up,
     # short enough that a leaked grant is near-worthless.
+    # --- Locations ---
+    # Nothing else bounds this: branches are created by an authenticated admin
+    # and cannot be deleted, so a broken loop would leave every picker in the
+    # product unusable and no way to undo it. Archived branches count, because
+    # they still hold a name.
+    MAX_LOCATIONS_PER_COMPANY: int = Field(default=200, ge=1, le=5000)
+
     # --- Bulk manifests ---
     # Small on purpose. The cap is what makes a batch processable in a single
     # background pass on a 512 MB instance, and it is the number the design was

@@ -39,6 +39,7 @@ ApiScope = Literal[
     "employees:write",
     "audit:read",
     "keys:manage",
+    "locations:manage",
 ]
 
 DEFAULT_SCOPES: tuple[ApiScope, ...] = (

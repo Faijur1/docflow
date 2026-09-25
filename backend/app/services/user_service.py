@@ -44,10 +44,12 @@ _ROLE_SCOPES: dict[str, frozenset[str]] = {
     "owner": frozenset({
         "transfers:read", "transfers:write", "consents:read", "consents:write",
         "employees:read", "employees:write", "audit:read", "keys:manage",
+        "locations:manage",
     }),
     "admin": frozenset({
         "transfers:read", "transfers:write", "consents:read", "consents:write",
         "employees:read", "employees:write", "audit:read", "keys:manage",
+        "locations:manage",
     }),
     "member": frozenset({
         "transfers:read", "transfers:write", "consents:read", "consents:write",
