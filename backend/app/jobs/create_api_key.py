@@ -15,6 +15,7 @@ the same service the endpoint uses.
 USAGE
     python -m app.jobs.create_api_key "Company Legal Name" [--days N]
     python -m app.jobs.create_api_key --id <uuid> [--days N]
+    python -m app.jobs.create_api_key --id <uuid> --scope locations:manage
 
 The plaintext key is printed once and never persisted. If it is lost, revoke it
 and mint another; there is no recovery, by design.
@@ -57,6 +58,14 @@ def main() -> int:
         "--name",
         default="cli-issued key",
         help="Label recorded against the key, for the audit trail",
+    )
+    parser.add_argument(
+        "--scope",
+        action="append",
+        dest="scopes",
+        help="Grant one scope, repeatable. Omit for the default set. Some "
+        "scopes are deliberately outside the default - locations:manage "
+        "reshapes the organisation, so a key does not get it by accident.",
     )
     args = parser.parse_args()
 
@@ -105,7 +114,13 @@ def main() -> int:
     service = AuthService(db)
     row, plaintext = service.issue_api_key(
         company["id"],
-        ApiKeyCreateRequest(name=args.name, expires_in_days=args.days),
+        ApiKeyCreateRequest(
+            name=args.name,
+            expires_in_days=args.days,
+            # Omitted entirely when unset, so the schema's default set applies
+            # rather than an empty list being taken as "no permissions".
+            **({"scopes": args.scopes} if args.scopes else {}),
+        ),
     )
 
     print("=" * 68)
