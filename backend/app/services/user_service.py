@@ -44,12 +44,12 @@ _ROLE_SCOPES: dict[str, frozenset[str]] = {
     "owner": frozenset({
         "transfers:read", "transfers:write", "consents:read", "consents:write",
         "employees:read", "employees:write", "audit:read", "keys:manage",
-        "locations:manage",
+        "locations:manage", "users:manage",
     }),
     "admin": frozenset({
         "transfers:read", "transfers:write", "consents:read", "consents:write",
         "employees:read", "employees:write", "audit:read", "keys:manage",
-        "locations:manage",
+        "locations:manage", "users:manage",
     }),
     "member": frozenset({
         "transfers:read", "transfers:write", "consents:read", "consents:write",
@@ -138,6 +138,55 @@ class UserService:
 
         created = result.data[0]
         logger.info("Created company user %s for company %s", created["id"], company_id)
+        return created
+
+    def create_company_user_with_hash(
+        self,
+        *,
+        company_id: UUID,
+        email: str,
+        full_name: str,
+        password_hash: str,
+        role: str = "member",
+        location_id: str | None = None,
+        email_verified: bool = False,
+    ) -> dict:
+        """Create a user from an already-hashed password.
+
+        Used by the invitation flow, where the password was chosen and hashed
+        at one step and the account is created at a later one, after the code
+        has been confirmed. The plaintext is not available here and must not
+        be: holding it across two requests to re-hash at the end would mean
+        storing a password in a form that could be read.
+
+        email_verified is set by the caller rather than defaulted, because the
+        only caller that can honestly set it is one that has just watched the
+        person receive a code at that address.
+        """
+        row = {
+            "company_id": str(company_id),
+            "email": normalize_email(email),
+            "full_name": full_name.strip(),
+            "password_hash": password_hash,
+            "role": role,
+            "location_id": location_id,
+        }
+        if email_verified:
+            row["email_verified_at"] = datetime.now(timezone.utc).isoformat()
+
+        try:
+            result = self._db.table("company_users").insert(row).execute()
+        except Exception as exc:
+            if "23505" in str(exc) or "duplicate" in str(exc).lower():
+                raise DuplicateUserError from None
+            raise
+
+        created = result.data[0]
+        logger.info(
+            "Created company user %s for company %s from an invitation",
+            created["id"],
+            company_id,
+        )
         return created
 
     def create_platform_admin(

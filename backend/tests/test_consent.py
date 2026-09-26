@@ -181,6 +181,7 @@ class CapturingNotifier:
         self.withdrawal_urls: list[str] = []
         self.reset_urls: list[str] = []
         self.otps: list[str] = []
+        self.invites: list[dict] = []
 
     def send_consent_request(self, *, email, employee_name, consent_url,
                              from_company, to_company):
@@ -201,6 +202,13 @@ class CapturingNotifier:
     # sender method stays invisible until a customer meets it.
     def send_password_reset(self, *, email, full_name, reset_url, expires_in_minutes):
         self.reset_urls.append(reset_url)
+
+    def send_invite(self, *, email, full_name, company_name, inviter_name,
+                    invite_url, expires_in_hours):
+        # Recorded with the address, because an invite going to the WRONG
+        # person is the failure worth catching, and a bare list of URLs cannot
+        # show it.
+        self.invites.append({"email": email, "url": invite_url})
 
 
 # -----------------------------------------------------------------------------

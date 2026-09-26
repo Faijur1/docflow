@@ -257,3 +257,70 @@ changed and nothing happens unless the link above is used.
         text=text,
         html=_wrap(body),
     )
+
+
+def invite_email(
+    *,
+    full_name: str,
+    company_name: str,
+    inviter_name: str | None,
+    invite_url: str,
+    expires_in_hours: int,
+) -> EmailContent:
+    """An invitation to join a company's account.
+
+    Names the company and, where known, the person who sent it. An invitation
+    from nobody in particular to an unnamed organisation is indistinguishable
+    from a phishing mail, and the recipient is about to be asked to set a
+    password.
+
+    Says plainly that a code follows. Someone who chooses a password and then
+    receives six unexplained digits has been given two reasons to worry.
+
+    EVERY INTERPOLATED VALUE IS ESCAPED
+    -----------------------------------
+    company_name is chosen by the company at registration and inviter_name by
+    whoever holds the account, so both are attacker-controlled as far as this
+    template is concerned. Dropping either into HTML unescaped would let a
+    registered company send markup of its choosing to any address it names.
+    """
+    name = html.escape(full_name)
+    company = html.escape(company_name)
+    url = html.escape(invite_url, quote=True)
+    by = f" by {html.escape(inviter_name)}" if inviter_name else ""
+
+    body = (
+        f"<p>Hello {name},</p>"
+        f"<p>You have been invited{by} to join <strong>{company}</strong> on "
+        "DocFlow, which handles the transfer of employment documents between "
+        "employers.</p>"
+        "<p>Setting up your account takes two steps: choose a password, then "
+        "enter a short code we will email you, to confirm this address is "
+        "yours.</p>"
+        f'<p style="margin:24px 0"><a href="{url}" '
+        'style="background:#1f6feb;color:#ffffff;text-decoration:none;'
+        'padding:12px 20px;border-radius:6px;display:inline-block">'
+        "Set up your account</a></p>"
+        f'<p style="color:#6b7280;font-size:13px">This invitation expires in '
+        f"{expires_in_hours} hours. If you were not expecting it, ignore this "
+        "email and no account will be created.</p>"
+    )
+
+    text = (
+        f"Hello {full_name},\n\n"
+        f"You have been invited{f' by {inviter_name}' if inviter_name else ''} "
+        f"to join {company_name} on DocFlow.\n\n"
+        "Setting up your account takes two steps: choose a password, then "
+        "enter a short code we will email you, to confirm this address is "
+        "yours.\n\n"
+        f"{invite_url}\n\n"
+        f"This invitation expires in {expires_in_hours} hours. If you were "
+        "not expecting it, ignore this email and no account will be "
+        "created.\n"
+    )
+
+    return EmailContent(
+        subject=f"You have been invited to join {company_name} on DocFlow",
+        html=_wrap(body),
+        text=text,
+    )

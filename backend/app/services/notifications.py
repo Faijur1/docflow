@@ -35,6 +35,7 @@ import httpx
 from app.core.config import settings
 from app.core.otp import mask_email
 from app.services.email_templates import (
+    invite_email,
     withdrawal_request_email,
     consent_request_email,
     otp_email,
@@ -95,6 +96,17 @@ class NotificationSender(Protocol):
         full_name: str,
         reset_url: str,
         expires_in_minutes: int,
+    ) -> None: ...
+
+    def send_invite(
+        self,
+        *,
+        email: str,
+        full_name: str,
+        company_name: str,
+        inviter_name: str | None,
+        invite_url: str,
+        expires_in_hours: int,
     ) -> None: ...
 
 
@@ -169,6 +181,24 @@ class LoggingNotificationSender:
             email,
             expires_in_minutes,
             reset_url,
+        )
+
+    def send_invite(
+        self,
+        *,
+        email: str,
+        full_name: str,
+        company_name: str,
+        inviter_name: str | None,
+        invite_url: str,
+        expires_in_hours: int,
+    ) -> None:
+        logger.warning(
+            "[DEV ONLY] Invite for %s to %s (valid %s hours): %s",
+            email,
+            company_name,
+            expires_in_hours,
+            invite_url,
         )
 
 
@@ -250,6 +280,25 @@ class ResendNotificationSender:
             expires_in_minutes=expires_in_minutes,
         )
         self._send(email, content, purpose="password_reset")
+
+    def send_invite(
+        self,
+        *,
+        email: str,
+        full_name: str,
+        company_name: str,
+        inviter_name: str | None,
+        invite_url: str,
+        expires_in_hours: int,
+    ) -> None:
+        content = invite_email(
+            full_name=full_name,
+            company_name=company_name,
+            inviter_name=inviter_name,
+            invite_url=invite_url,
+            expires_in_hours=expires_in_hours,
+        )
+        self._send(email, content, purpose="invite")
 
     # --- transport ---------------------------------------------------------
 

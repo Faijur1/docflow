@@ -52,6 +52,7 @@ PRODUCTION = dict(
     # Sent to employees by email, so production refuses loopback and http.
     CONSENT_PORTAL_URL="https://portal.docflow.example/consent",
     PASSWORD_RESET_URL="https://portal.docflow.example/reset-password",
+    INVITE_PORTAL_URL="https://portal.docflow.example/invite",
     # No safe default: wrong either way in the wrong place, so production
     # requires an explicit choice rather than inheriting one.
     TRUST_PROXY_HEADERS=True,
@@ -388,7 +389,7 @@ def test_reusing_one_secret_for_another_is_refused(name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ("CONSENT_PORTAL_URL", "PASSWORD_RESET_URL")
+    "name", ("CONSENT_PORTAL_URL", "PASSWORD_RESET_URL", "INVITE_PORTAL_URL")
 )
 @pytest.mark.parametrize(
     "value",

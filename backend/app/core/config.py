@@ -128,6 +128,17 @@ class Settings(BaseSettings):
     # Delivery grants are bearer capabilities for real documents, so they are
     # deliberately short-lived. Long enough for a batch job to pick one up,
     # short enough that a leaked grant is near-worthless.
+    # --- Invitations ---
+    INVITE_EXPIRE_HOURS: int = Field(default=72, ge=1, le=336)
+    # Where the invitee lands. Sent to a person who is not us, so production
+    # refuses loopback and http for the same reason it does for consent and
+    # password reset - see _require_reachable_url.
+    INVITE_PORTAL_URL: str = "http://localhost:3000/invite"
+    # Per company, per hour. An invite is an email to an arbitrary address,
+    # which is the shape of harm H-2 was about; bounded even though the caller
+    # is an authenticated admin.
+    RATE_LIMIT_INVITE_PER_HOUR: int = Field(default=20, ge=1, le=200)
+
     # --- Locations ---
     # Nothing else bounds this: branches are created by an authenticated admin
     # and cannot be deleted, so a broken loop would leave every picker in the
@@ -546,6 +557,7 @@ class Settings(BaseSettings):
         # password reset is the only way back into a locked account.
         self._require_reachable_url("CONSENT_PORTAL_URL", self.CONSENT_PORTAL_URL)
         self._require_reachable_url("PASSWORD_RESET_URL", self.PASSWORD_RESET_URL)
+        self._require_reachable_url("INVITE_PORTAL_URL", self.INVITE_PORTAL_URL)
 
         # Both values are dangerous in the wrong place, so neither default is
         # safe to inherit. Behind a proxy, leaving it false collapses every
