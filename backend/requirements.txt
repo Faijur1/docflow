@@ -16,7 +16,7 @@ email-validator==2.2.0
 supabase==2.31.0
 
 # --- Auth & crypto ---
-pyjwt==2.13.0
+pyjwt==2.15.0
 argon2-cffi==23.1.0
 
 # --- HTTP client (HR system connectors) ---
