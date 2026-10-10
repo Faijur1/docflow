@@ -119,6 +119,22 @@ describe("every endpoint is under /api/v1", () => {
     expect(calls[0].init.credentials).toBe("include");
   });
 
+  it("the invitation endpoints are prefixed", async () => {
+    const calls = captureFetch({ body: { email: "a@b.co", awaiting_code: false } });
+    const portal = await loadPortal();
+    const token = "t".repeat(43);
+
+    await portal.describeInvite(token);
+    await portal.setInvitePassword(token, "A-Password-Long-Enough-42");
+    await portal.confirmInvite(token, "123456");
+
+    expect(calls.map((c) => c.url)).toEqual([
+      `${API_BASE}/api/v1/auth/invites/${token}`,
+      `${API_BASE}/api/v1/auth/invites/${token}/password`,
+      `${API_BASE}/api/v1/auth/invites/${token}/confirm`,
+    ]);
+  });
+
   it("the JSON helper's callers are prefixed too", async () => {
     const calls = captureFetch({ body: { company_id: "x" } });
     const portal = await loadPortal();

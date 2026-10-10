@@ -788,3 +788,53 @@ export function requestBatchConsents(
     { method: "POST" },
   );
 }
+
+// -----------------------------------------------------------------------------
+// Invitations
+// -----------------------------------------------------------------------------
+//
+// The invitee has no account yet, so none of these carry a session. What they
+// carry is a token from an email, which the API treats as identifying an
+// invitation and nothing more - accepting one creates an account but does not
+// sign anybody in.
+
+export interface InviteDetails {
+  /** Their own address. Shown so they can see the invite was meant for them. */
+  email: string;
+  full_name: string;
+  company_name: string;
+  role: string;
+  expires_at: string;
+  /** True once a password is set and a code sent, so a reload resumes here. */
+  awaiting_code: boolean;
+}
+
+export interface InviteAccepted {
+  email: string;
+  full_name: string;
+  role: string;
+}
+
+export function describeInvite(token: string): Promise<InviteDetails> {
+  return call<InviteDetails>(`/api/v1/auth/invites/${token}`);
+}
+
+export function setInvitePassword(
+  token: string,
+  password: string,
+): Promise<{ expires_in_minutes: number }> {
+  return call<{ expires_in_minutes: number }>(
+    `/api/v1/auth/invites/${token}/password`,
+    { method: "POST", body: JSON.stringify({ password }) },
+  );
+}
+
+export function confirmInvite(
+  token: string,
+  otp: string,
+): Promise<InviteAccepted> {
+  return call<InviteAccepted>(`/api/v1/auth/invites/${token}/confirm`, {
+    method: "POST",
+    body: JSON.stringify({ otp }),
+  });
+}
