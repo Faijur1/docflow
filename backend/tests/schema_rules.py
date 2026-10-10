@@ -361,6 +361,31 @@ def _check_company_user_invites(row: dict) -> None:
 
 
 
+def _check_company_locations(row: dict) -> None:
+    """Mirrors 0019.
+
+    Added after company_user_invites shipped a contradiction that no test
+    could see, because the stub modelled none of its constraints. The rule
+    taken from that: a table's CHECKs belong here in the change that creates
+    the table, or its tests are asserting against a database that does not
+    exist.
+
+    The blank-name rule is the one worth having. A whitespace-only name passes
+    a length check and renders as an empty row that cannot be told apart from
+    another - and routing matches on this value.
+    """
+    name = row.get("name")
+    if name is None or not (1 <= len(str(name)) <= 120):
+        _fail("company_locations_name_len", f"length={len(str(name or ''))}")
+    if name is not None and not str(name).strip():
+        _fail("company_locations_name_not_blank")
+
+    code = row.get("code")
+    if code is not None and not (1 <= len(str(code).strip()) <= 32):
+        _fail("company_locations_code_len", f"code={code!r}")
+
+
+
 _RULES = {
     "password_reset_tokens": _check_password_reset_tokens,
     "company_users": _check_company_users,
@@ -377,6 +402,7 @@ _RULES = {
     "transfer_batches": _check_transfer_batches,
     "transfer_batch_rows": _check_transfer_batch_rows,
     "company_user_invites": _check_company_user_invites,
+    "company_locations": _check_company_locations,
 }
 
 
