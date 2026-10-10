@@ -54,6 +54,22 @@ from app.services.transfer_service import (
 # A key function returning None means the index does not apply to that row -
 # a partial index, in other words.
 _UNIQUE_INDEXES: dict[str, list] = {
+    # Primary keys. Obvious, and absent until a test appended a second row with
+    # an id the fixture had already used: the duplicate was accepted, limit(1)
+    # returned the first, and the failure looked like a service bug.
+    "companies": [lambda r: ("pk", r.get("id"))],
+    "company_users": [lambda r: ("pk", r.get("id")),
+                      lambda r: ("email", (r.get("email") or "").lower())],
+    "company_domain_verifications": [
+        # company_domain_verifications_one_live: at most one outstanding code
+        # per company, so a second request has to supersede the first rather
+        # than leaving two codes that both work.
+        lambda r: (
+            ("one_live", r.get("company_id"))
+            if not r.get("verified_at") and not r.get("invalidated_at")
+            else None
+        ),
+    ],
     "company_locations": [
         # (company_id, lower(name)) - the constraint routing depends on.
         lambda r: ("name", r.get("company_id"), (r.get("name") or "").strip().lower()),
@@ -290,6 +306,13 @@ class _Query:
                 row.setdefault("created_count", 0)
                 row.setdefault("failed_count", 0)
                 for field in ("started_at", "finished_at", "created_by"):
+                    row.setdefault(field, None)
+            if self._table == "company_domain_verifications":
+                row.setdefault("attempts", 0)
+                for field in (
+                    "company_user_id", "verified_at", "invalidated_at",
+                    "invalidation_reason",
+                ):
                     row.setdefault(field, None)
             if self._table == "transfer_batch_rows":
                 row.setdefault("status", "pending")

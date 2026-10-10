@@ -386,6 +386,33 @@ def _check_company_locations(row: dict) -> None:
 
 
 
+def _check_company_domain_verifications(row: dict) -> None:
+    """Mirrors 0023.
+
+    Written in the same change as the table, which is the rule adopted after
+    company_user_invites shipped a contradiction the stub could not see.
+    """
+    if not _matches(row.get("otp_hash"), r"^[a-f0-9]{64}$"):
+        _fail("company_domain_verifications_otp_hash_format")
+
+    domain = row.get("domain")
+    if not domain or "." not in str(domain) or str(domain) != str(domain).lower():
+        _fail("company_domain_verifications_domain_format", f"domain={domain!r}")
+
+    sent_to = str(row.get("sent_to", ""))
+    if sent_to != sent_to.lower():
+        _fail("company_domain_verifications_sent_to_lowercase")
+
+    attempts = row.get("attempts") or 0
+    if attempts < 0 or attempts > 100:
+        _fail("company_domain_verifications_attempts_sane")
+
+    # A code cannot be both accepted and killed.
+    if row.get("verified_at") is not None and row.get("invalidated_at") is not None:
+        _fail("company_domain_verifications_one_outcome")
+
+
+
 _RULES = {
     "password_reset_tokens": _check_password_reset_tokens,
     "company_users": _check_company_users,
@@ -403,6 +430,7 @@ _RULES = {
     "transfer_batch_rows": _check_transfer_batch_rows,
     "company_user_invites": _check_company_user_invites,
     "company_locations": _check_company_locations,
+    "company_domain_verifications": _check_company_domain_verifications,
 }
 
 

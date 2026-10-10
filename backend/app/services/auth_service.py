@@ -17,7 +17,7 @@ from supabase import Client
 
 from app.core.config import settings
 from app.core.exceptions import DocFlowError, NotFoundError
-from app.core.email_domains import domain_of
+from app.core.email_domains import domain_of, verification_path_for
 from app.core.hashing import (
     generate_api_key,
     parse_api_key,
@@ -118,6 +118,10 @@ class AuthService:
             # This is a CLAIM. verified_domain stays null until something
             # actually establishes control.
             "claimed_domain": domain_of(payload.owner.email),
+            # Which question this registrant is being asked, derived from the
+            # same address as the claim so the two cannot disagree. A routing
+            # record, not a judgement: both paths end at a human decision.
+            "verification_path": verification_path_for(payload.owner.email),
             "status": "pending_verification",
         }
 

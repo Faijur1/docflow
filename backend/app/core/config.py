@@ -128,6 +128,13 @@ class Settings(BaseSettings):
     # Delivery grants are bearer capabilities for real documents, so they are
     # deliberately short-lived. Long enough for a batch job to pick one up,
     # short enough that a leaked grant is near-worthless.
+
+    # --- Company verification ---
+    # Each send is an email to a company address. Bounded per company even
+    # though the caller is authenticated, for the same reason consent requests
+    # are - and low, because a registrant needs one code, not twenty.
+    RATE_LIMIT_DOMAIN_VERIFY_PER_HOUR: int = Field(default=10, ge=1, le=100)
+
     # --- Invitations ---
     INVITE_EXPIRE_HOURS: int = Field(default=72, ge=1, le=336)
     # Where the invitee lands. Sent to a person who is not us, so production

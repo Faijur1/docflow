@@ -825,6 +825,9 @@ def test_a_free_provider_registration_claims_the_free_provider(
         CompanyRegistrationRequest(
             legal_name="Small Co",
             contact_email="smallco@gmail.com",
+            # Required on this path: there is no domain to prove control of,
+            # so the evidence has to be a registration number.
+            gstin="29AAAASDSD54D55",
             owner={
                 "full_name": "Owner Person",
                 "email": "smallco.owner@gmail.com",
@@ -835,6 +838,9 @@ def test_a_free_provider_registration_claims_the_free_provider(
 
     assert company["claimed_domain"] == "gmail.com"
     assert company.get("verified_domain") is None
+    # Routed to documents, so a person reads the GSTIN rather than a code
+    # being sent to a mailbox that proves nothing about the company.
+    assert company["verification_path"] == "documents"
 
 
 def test_the_api_no_longer_accepts_a_domain_at_registration(
@@ -890,3 +896,38 @@ def test_domain_of_returns_none_rather_than_raising(address: str) -> None:
     from app.core.email_domains import domain_of
 
     assert domain_of(address) is None
+
+
+def test_a_corporate_registration_is_routed_to_the_domain_path(
+    service: AuthService, db: StubClient
+) -> None:
+    """No documents required: the mailbox is the evidence to be collected."""
+    company, _key, _plain, _owner = _register(service, "Acme", "hr@acme.example")
+
+    assert company["verification_path"] == "domain"
+    assert company["claimed_domain"] == "acme.example"
+    # Proven later, by a code. Registration alone proves nothing.
+    assert company.get("verified_domain") is None
+
+
+def test_a_free_provider_registration_without_documents_is_refused() -> None:
+    """The one case registration now rejects outright.
+
+    Not a judgement about the company - running on Gmail is ordinary for
+    smaller Indian employers - but there is no domain to check, so something
+    else has to be offered.
+    """
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError) as caught:
+        CompanyRegistrationRequest(
+            legal_name="Small Co",
+            contact_email="smallco@gmail.com",
+            owner={
+                "full_name": "Owner Person",
+                "email": "smallco.owner@gmail.com",
+                "password": OWNER_PASSWORD,
+            },
+        )
+
+    assert "GSTIN or CIN" in str(caught.value)

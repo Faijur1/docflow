@@ -11,6 +11,7 @@ from app.api.v1 import (
     audit,
     auth,
     consent,
+    domain_verification,
     health,
     internal,
     invites,
@@ -25,6 +26,9 @@ api_router.include_router(health.router)
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
 api_router.include_router(sessions.router, prefix="/auth", tags=["auth"])
 api_router.include_router(invites.router, prefix="/auth", tags=["invites"])
+api_router.include_router(
+    domain_verification.router, prefix="/auth", tags=["verification"]
+)
 api_router.include_router(
     password_reset.router, prefix="/auth/password-reset", tags=["auth"]
 )

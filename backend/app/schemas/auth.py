@@ -12,7 +12,14 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from app.core.hashing import normalize_email, normalize_phone
 from app.core.password_policy import (
@@ -101,6 +108,33 @@ class CompanyRegistrationRequest(BaseModel):
 
     # The first user of this company, created with the 'owner' role.
     owner: OwnerAccountInput
+
+    @model_validator(mode="after")
+    def _documents_required_without_a_corporate_domain(self) -> "CompanyRegistrationRequest":
+        """A registrant on a mailbox provider must show a registration number.
+
+        There is no domain to prove control of, so the evidence has to be
+        something else. GST or CIN - not both: a sole proprietorship may have
+        GST and no CIN, and a dormant private limited the reverse.
+
+        Checked here as well as by the database so the answer names the field
+        and explains why, rather than surfacing as a constraint violation. This
+        is not a judgement about the company: running on Gmail is ordinary for
+        smaller Indian employers, which is precisely why this path exists
+        instead of registration refusing them.
+        """
+        from app.core.email_domains import verification_path_for
+
+        if verification_path_for(self.owner.email) != "documents":
+            return self
+
+        if not (self.gstin or self.cin):
+            raise ValueError(
+                "Because you are registering with a personal email provider "
+                "rather than your company's own domain, we need a GSTIN or CIN "
+                "so your company can be verified."
+            )
+        return self
 
     @field_validator("contact_email")
     @classmethod
