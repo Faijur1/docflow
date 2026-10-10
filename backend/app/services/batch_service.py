@@ -62,6 +62,7 @@ class BatchService:
         *,
         parsed: ParsedManifest,
         company_id: UUID,
+        actor_type: str = "company_user",
         actor_id: UUID | None = None,
         request_id: str | None = None,
     ) -> dict:
@@ -121,7 +122,12 @@ class BatchService:
             self._db.table("transfer_batch_rows").insert(rows).execute()
 
         self._audit.record(
-            actor_type="company_user" if actor_id else "api_client",
+        # Taken from the caller, never inferred. Both credential paths always
+        # set actor_id - a key id or a user id - so an `if actor_id` test was
+        # always true and recorded every API-key action as a person, with
+        # actor_id pointing at a key. AuditService never raises, so nothing
+        # objected.
+            actor_type=actor_type,
             actor_id=actor_id,
             action="batch.created",
             entity_type="transfer_batch",
@@ -155,6 +161,7 @@ class BatchService:
         batch: dict,
         parsed: ParsedManifest,
         company_id: UUID,
+        actor_type: str = "company_user",
         actor_id: UUID | None = None,
         request_id: str | None = None,
     ) -> dict:
@@ -196,12 +203,14 @@ class BatchService:
                     row_number=row_number,
                     payload=row.payload,
                     company_id=company_id,
+                    actor_type=actor_type,
                     actor_id=actor_id,
                     request_id=request_id,
                 )
 
         return self._finalise(
-            batch_id, company_id=company_id, actor_id=actor_id, request_id=request_id
+            batch_id, company_id=company_id, actor_type=actor_type, actor_id=actor_id,
+            request_id=request_id
         )
 
     def _process_row(
@@ -211,6 +220,7 @@ class BatchService:
         row_number: int,
         payload,
         company_id: UUID,
+        actor_type: str,
         actor_id: UUID | None,
         request_id: str | None,
     ) -> None:
@@ -273,6 +283,7 @@ class BatchService:
         company_id: UUID,
         consents,
         reserve,
+        actor_type: str = "company_user",
         actor_id: UUID | None = None,
         request_id: str | None = None,
     ) -> dict:
@@ -368,7 +379,12 @@ class BatchService:
         }
 
         self._audit.record(
-            actor_type="company_user" if actor_id else "api_client",
+        # Taken from the caller, never inferred. Both credential paths always
+        # set actor_id - a key id or a user id - so an `if actor_id` test was
+        # always true and recorded every API-key action as a person, with
+        # actor_id pointing at a key. AuditService never raises, so nothing
+        # objected.
+            actor_type=actor_type,
             actor_id=actor_id,
             action="batch.consent_requested",
             entity_type="transfer_batch",
@@ -422,6 +438,7 @@ class BatchService:
         batch_id: str,
         *,
         company_id: UUID,
+        actor_type: str,
         actor_id: UUID | None,
         request_id: str | None,
     ) -> dict:
@@ -477,7 +494,12 @@ class BatchService:
         ).data[0]
 
         self._audit.record(
-            actor_type="company_user" if actor_id else "api_client",
+        # Taken from the caller, never inferred. Both credential paths always
+        # set actor_id - a key id or a user id - so an `if actor_id` test was
+        # always true and recorded every API-key action as a person, with
+        # actor_id pointing at a key. AuditService never raises, so nothing
+        # objected.
+            actor_type=actor_type,
             actor_id=actor_id,
             action="batch.finished",
             entity_type="transfer_batch",

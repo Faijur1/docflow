@@ -186,3 +186,57 @@ def test_an_unknown_branch_is_a_404(client) -> None:
     )
 
     assert response.status_code == 404
+
+
+# -----------------------------------------------------------------------------
+# What the audit trail says about WHO acted
+# -----------------------------------------------------------------------------
+
+
+def _key_context(status: str = "verified") -> AuthContext:
+    """An API key granted locations:manage.
+
+    The scope is outside DEFAULT_SCOPES but can be granted explicitly, so this
+    is a real caller rather than a hypothetical one.
+    """
+    return AuthContext(
+        company_id=uuid.UUID(NEW_CO),
+        company_name="New Co",
+        company_status=status,
+        scopes=frozenset({"transfers:read", "locations:manage"}),
+        actor_type="api_client",
+        actor_id=uuid.uuid4(),
+        # A key has no person behind it.
+        user_id=None,
+        user_email=None,
+        role=None,
+    )
+
+
+def test_a_key_is_recorded_as_a_key_not_a_person(client, stub) -> None:
+    """The audit trail must not claim a human did this.
+
+    The actor used to be inferred with `"company_user" if actor_id else
+    "api_client"` - but both credential paths always set actor_id (a key id or
+    a user id), so the test was always true and every key-driven change was
+    recorded as a person, with actor_id pointing at an API key. AuditService
+    never raises, so nothing objected.
+    """
+    # Build through the fixture so the database and auth-service overrides are
+    # in place, then swap only the credential. A bare TestClient(app) would
+    # reach for the real Supabase.
+    http = client("owner")
+    app.dependency_overrides[get_auth_context] = _key_context
+    response = http.post(BRANCHES, json={"name": "Pune"})
+
+    assert response.status_code == 201, response.text
+    entries = [r for r in stub.store["audit_log"] if r["action"] == "location.created"]
+    assert entries, "the create was not audited at all"
+    assert entries[-1]["actor_type"] == "api_client"
+
+
+def test_a_session_is_still_recorded_as_a_person(client, stub) -> None:
+    client("owner").post(BRANCHES, json={"name": "Nagpur"})
+
+    entries = [r for r in stub.store["audit_log"] if r["action"] == "location.created"]
+    assert entries[-1]["actor_type"] == "company_user"

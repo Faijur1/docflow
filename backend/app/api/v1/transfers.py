@@ -385,6 +385,7 @@ def create_batch(
     batch = service.create_or_resume(
         parsed=parsed,
         company_id=context.company_id,
+        actor_type=context.actor_type,
         actor_id=context.actor_id,
         request_id=_request_id(request),
     )
@@ -397,6 +398,7 @@ def create_batch(
         batch=batch,
         parsed=parsed,
         company_id=context.company_id,
+        actor_type=context.actor_type,
         actor_id=context.actor_id,
         request_id=_request_id(request),
     )
@@ -465,6 +467,7 @@ def request_batch_consents(
         company_id=context.company_id,
         consents=consents,
         reserve=reserve,
+        actor_type=context.actor_type,
         actor_id=context.actor_id,
         request_id=_request_id(request),
     )

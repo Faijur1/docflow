@@ -177,6 +177,7 @@ def test_an_interrupted_batch_is_finished_by_re_uploading(service, db) -> None:
         row_number=parsed.rows[0].row_number,
         payload=parsed.rows[0].payload,
         company_id=uuid.UUID(NEW_CO),
+        actor_type="company_user",
         actor_id=ACTOR,
         request_id=None,
     )
@@ -229,6 +230,7 @@ def test_a_crash_between_creating_and_recording_does_not_duplicate(
         row_number=parsed.rows[0].row_number,
         payload=parsed.rows[0].payload,
         company_id=uuid.UUID(NEW_CO),
+        actor_type="company_user",
         actor_id=ACTOR,
         request_id=None,
     )

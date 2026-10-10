@@ -122,6 +122,7 @@ class LocationService:
         company_id: UUID,
         name: str,
         code: str | None = None,
+        actor_type: str = "company_user",
         actor_id: UUID | None = None,
         request_id: str | None = None,
     ) -> dict:
@@ -143,7 +144,12 @@ class LocationService:
             raise
 
         self._audit.record(
-            actor_type="company_user" if actor_id else "api_client",
+        # Taken from the caller, never inferred. Both credential paths always
+        # set actor_id - a key id or a user id - so an `if actor_id` test was
+        # always true and recorded every API-key action as a person, with
+        # actor_id pointing at a key. AuditService never raises, so nothing
+        # objected.
+            actor_type=actor_type,
             actor_id=actor_id,
             action="location.created",
             entity_type="company_location",
@@ -166,6 +172,7 @@ class LocationService:
         name: str | None = None,
         code: str | None = None,
         archived: bool | None = None,
+        actor_type: str = "company_user",
         actor_id: UUID | None = None,
         request_id: str | None = None,
     ) -> dict:
@@ -211,7 +218,12 @@ class LocationService:
             action = "location.restored"
 
         self._audit.record(
-            actor_type="company_user" if actor_id else "api_client",
+        # Taken from the caller, never inferred. Both credential paths always
+        # set actor_id - a key id or a user id - so an `if actor_id` test was
+        # always true and recorded every API-key action as a person, with
+        # actor_id pointing at a key. AuditService never raises, so nothing
+        # objected.
+            actor_type=actor_type,
             actor_id=actor_id,
             action=action,
             entity_type="company_location",

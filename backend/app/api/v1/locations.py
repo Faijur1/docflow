@@ -106,6 +106,7 @@ def create_location(
         company_id=context.company_id,
         name=payload.name,
         code=payload.code,
+        actor_type=context.actor_type,
         actor_id=context.actor_id,
         request_id=_request_id(request),
     )
@@ -138,6 +139,7 @@ def update_location(
         name=payload.name,
         code=payload.code,
         archived=payload.archived,
+        actor_type=context.actor_type,
         actor_id=context.actor_id,
         request_id=_request_id(request),
     )
