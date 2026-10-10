@@ -34,6 +34,11 @@ from app.api.deps import (
 )
 from app.core.config import settings
 from app.core.file_types import ACCEPTED_DESCRIPTION
+from app.schemas.assignment import (
+    AssignmentPublic,
+    ReassignRequest,
+    ReleaseRequest,
+)
 from app.schemas.consent import DocumentType
 from app.schemas.transfer import (
     BatchAcceptedResponse,
@@ -49,6 +54,7 @@ from app.schemas.transfer import (
     TransferPublic,
     TransferStartResponse,
 )
+from app.services.assignment_service import AssignmentService
 from app.services.audit_service import AuditService
 from app.services.connectors import HRSystemConnector, get_connector
 from app.api.v1.consent import ConsentDep, limit_consent_requests
@@ -114,6 +120,16 @@ def get_transfer_service(
 
 
 TransferDep = Annotated[TransferService, Depends(get_transfer_service)]
+
+
+def get_assignment_service(
+    db: Annotated[object, Depends(get_db_client)],
+    audit: Annotated[AuditService, Depends(get_audit_service)],
+) -> AssignmentService:
+    return AssignmentService(db, audit)
+
+
+AssignmentDep = Annotated[AssignmentService, Depends(get_assignment_service)]
 
 
 def get_batch_service(
@@ -203,6 +219,7 @@ def create_transfer(
 def list_transfers(
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
     service: TransferDep,
+    assignments: AssignmentDep,
     status_filter: Annotated[str | None, Query(alias="status", max_length=32)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -214,8 +231,17 @@ def list_transfers(
         limit=limit,
         offset=offset,
     )
+    # One query for the page, scoped to the authenticated company - so a row
+    # carries this company's own claim and never the counterparty's.
+    claims = assignments.for_transfers(
+        transfer_ids=[row["id"] for row in rows],
+        company_id=context.company_id,
+    )
     return TransferListResponse(
-        transfers=[TransferPublic(**row) for row in rows],
+        transfers=[
+            TransferPublic(**row, assignment=claims.get(str(row["id"])))
+            for row in rows
+        ],
         total=total,
         limit=limit,
         offset=offset,
@@ -232,6 +258,7 @@ def get_transfer(
     transfer_id: UUID,
     context: Annotated[CurrentCompany, Depends(RequireScope("transfers:read"))],
     service: TransferDep,
+    assignments: AssignmentDep,
 ) -> TransferPublic:
     """A transfer this company is a party to.
 
@@ -239,7 +266,10 @@ def get_transfer(
     does not exist.
     """
     return TransferPublic(
-        **service.get_transfer(transfer_id=transfer_id, company_id=context.company_id)
+        **service.get_transfer(transfer_id=transfer_id, company_id=context.company_id),
+        assignment=assignments.for_transfer(
+            transfer_id=transfer_id, company_id=context.company_id
+        ),
     )
 
 
@@ -675,4 +705,112 @@ def cancel_transfer(
     )
     return TransferPublic(
         **service.get_transfer(transfer_id=transfer_id, company_id=context.company_id)
+    )
+
+
+# -----------------------------------------------------------------------------
+# The claim queue
+# -----------------------------------------------------------------------------
+# These three change who inside the company is handling a request. They never
+# touch the transfer itself: `transfers.status` is shared with the counterparty
+# and guarded by triggers, and an internal work assignment is not a stage of
+# the transfer.
+#
+# `transfers:write` is the gate rather than a new scope. Claiming is ordinary
+# work for anyone who can act on transfers, and reassigning is additionally
+# restricted to owner/admin inside the service, by role rather than scope -
+# roles are what a session carries.
+
+
+@router.post(
+    "/{transfer_id}/claim",
+    response_model=AssignmentPublic,
+    summary="Take responsibility for a transfer",
+    dependencies=[Depends(limit_transfer_write), Depends(require_verified_company)],
+)
+def claim_transfer(
+    transfer_id: UUID,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    assignments: AssignmentDep,
+) -> AssignmentPublic:
+    """Claim a transfer for the signed-in person.
+
+    Refused for an API key: a claim records which person is handling the
+    request, and a key has nobody behind it. Two people claiming at the same
+    moment is resolved by the database, and the loser is told who holds it.
+    """
+    return AssignmentPublic(
+        **assignments.claim(
+            transfer_id=transfer_id,
+            company_id=context.company_id,
+            actor_type=context.actor_type,
+            actor_id=context.actor_id,
+            user_id=context.user_id,
+            request_id=_request_id(request),
+        )
+    )
+
+
+@router.post(
+    "/{transfer_id}/release",
+    response_model=AssignmentPublic,
+    summary="Hand a transfer back to the queue",
+    dependencies=[Depends(limit_transfer_write), Depends(require_verified_company)],
+)
+def release_transfer(
+    transfer_id: UUID,
+    payload: ReleaseRequest,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    assignments: AssignmentDep,
+) -> AssignmentPublic:
+    """Release your own claim, or - as an owner or admin - a colleague's.
+
+    There is no automatic release of stale claims: freeing work that is
+    genuinely in progress is worse than a queue entry that looks idle, so a
+    person decides.
+    """
+    return AssignmentPublic(
+        **assignments.release(
+            transfer_id=transfer_id,
+            company_id=context.company_id,
+            actor_type=context.actor_type,
+            actor_id=context.actor_id,
+            user_id=context.user_id,
+            role=context.role,
+            reason=payload.reason,
+            request_id=_request_id(request),
+        )
+    )
+
+
+@router.post(
+    "/{transfer_id}/reassign",
+    response_model=AssignmentPublic,
+    summary="Move a transfer to a named colleague",
+    dependencies=[Depends(limit_transfer_write), Depends(require_verified_company)],
+)
+def reassign_transfer(
+    transfer_id: UUID,
+    payload: ReassignRequest,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("transfers:write"))],
+    assignments: AssignmentDep,
+) -> AssignmentPublic:
+    """Owner/admin only. Releases whoever holds it and claims it for the target
+    in one operation, so the live index never sees two rows.
+    """
+    return AssignmentPublic(
+        **assignments.reassign(
+            transfer_id=transfer_id,
+            company_id=context.company_id,
+            to_user_id=payload.to_user_id,
+            actor_type=context.actor_type,
+            actor_id=context.actor_id,
+            user_id=context.user_id,
+            role=context.role,
+            reason=payload.reason,
+            request_id=_request_id(request),
+        )
     )

@@ -14,6 +14,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.core.hashing import normalize_email, normalize_phone
+from app.schemas.assignment import AssignmentPublic
 from app.schemas.consent import DocumentType
 
 _E164_RE_MESSAGE = "Phone must be in E.164 format, e.g. +919876543210"
@@ -188,6 +189,10 @@ class TransferPublic(BaseModel):
     fulfilment: str | None = None
 
     documents: list[TransferDocumentPublic] = Field(default_factory=list)
+    # This company's own claim, or null when nobody here has picked it up.
+    # Never the counterparty's: who handles a request is internal staffing,
+    # and the service only ever resolves it for the authenticated company.
+    assignment: AssignmentPublic | None = None
 
 
 class BatchRowPublic(BaseModel):

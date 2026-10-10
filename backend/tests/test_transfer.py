@@ -60,6 +60,17 @@ _UNIQUE_INDEXES: dict[str, list] = {
     "companies": [lambda r: ("pk", r.get("id"))],
     "company_users": [lambda r: ("pk", r.get("id")),
                       lambda r: ("email", (r.get("email") or "").lower())],
+    "transfer_assignments": [
+        # transfer_assignments_one_live_claim: at most one live claim per
+        # (transfer, company). This index IS the concurrency control for two
+        # people claiming at once, so a stub that accepted duplicates would let
+        # the double-claim test pass against a service that never checked.
+        lambda r: (
+            ("one_live", r.get("transfer_id"), r.get("company_id"))
+            if not r.get("released_at")
+            else None
+        ),
+    ],
     "company_domain_verifications": [
         # company_domain_verifications_one_live: at most one outstanding code
         # per company, so a second request has to supersede the first rather
@@ -306,6 +317,10 @@ class _Query:
                 row.setdefault("created_count", 0)
                 row.setdefault("failed_count", 0)
                 for field in ("started_at", "finished_at", "created_by"):
+                    row.setdefault(field, None)
+            if self._table == "transfer_assignments":
+                row.setdefault("claimed_at", row["created_at"])
+                for field in ("released_at", "released_by", "release_reason"):
                     row.setdefault(field, None)
             if self._table == "company_domain_verifications":
                 row.setdefault("attempts", 0)

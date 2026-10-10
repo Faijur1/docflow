@@ -413,6 +413,39 @@ def _check_company_domain_verifications(row: dict) -> None:
 
 
 
+def _check_transfer_assignments(row: dict) -> None:
+    """Mirrors 0024.
+
+    Written in the same change as the table, which is the rule adopted after
+    company_user_invites shipped a contradiction the stub could not see.
+
+    The composite foreign keys (claimant and releaser must belong to the
+    company whose queue it is) are not CHECKs and are not enforced here - the
+    stub models no cross-table references. Tests assert that property through
+    the service instead, which is where it would actually be violated.
+    """
+    claimed_at = row.get("claimed_at")
+    released_at = row.get("released_at")
+
+    if released_at is not None and claimed_at is not None:
+        if str(released_at) < str(claimed_at):
+            _fail("transfer_assignments_released_after_claim")
+
+    if released_at is None and row.get("released_by") is not None:
+        _fail("transfer_assignments_releaser_only_when_released")
+
+    if released_at is None and row.get("release_reason") is not None:
+        _fail("transfer_assignments_reason_only_when_released")
+
+    reason = row.get("release_reason")
+    if reason is not None and len(str(reason)) > 200:
+        _fail("transfer_assignments_reason_len")
+
+    # NOT NULL, and the reason the route refuses an API key.
+    if not row.get("claimed_by"):
+        _fail("transfer_assignments.claimed_by NOT NULL")
+
+
 _RULES = {
     "password_reset_tokens": _check_password_reset_tokens,
     "company_users": _check_company_users,
@@ -431,6 +464,7 @@ _RULES = {
     "company_user_invites": _check_company_user_invites,
     "company_locations": _check_company_locations,
     "company_domain_verifications": _check_company_domain_verifications,
+    "transfer_assignments": _check_transfer_assignments,
 }
 
 

@@ -378,9 +378,29 @@ in advance, since D-2 and D-3 were both found only by sending real mail.
 ## 10. Open questions
 
 1. **Digest cadence** — fixed interval, or first-item-then-quiet-period?
-2. **Stale claims** — auto-release, and after how long?
-3. **HR changes branch** — what happens to their open claims?
-4. **Does the receiving company get a queue too?** The schema supports it;
-   routing and notifications currently assume the releasing side.
-5. **Free-provider list** — vendored and maintained here, or a dependency? It
+2. **Free-provider list** — vendored and maintained here, or a dependency? It
    will be wrong sometimes either way.
+
+### Decided while building step 4
+
+**Stale claims — no automatic release.** `claimed_at` makes staleness visible
+and an owner or admin reassigns. A sweep was rejected because releasing work
+that is genuinely in progress is worse than a queue entry that merely looks
+idle, and it would need a scheduled job that does not exist.
+
+**A user's claims survive their deactivation and any branch change.** A claim
+records who was doing the work, which stays true afterwards; deactivation
+already stops them signing in, so the work just needs reassigning. Auto-release
+was rejected because it silently rewrites an assignment record and couples user
+management to the transfer queue.
+
+**Both companies get a queue.** `company_id` on the assignment is whose queue
+it is, so the releasing and receiving sides claim independently. Neither sees
+the other's assignment: who covers which branch is staffing information, and
+the counterparty has no use for it that justifies the leak. Enforced by the
+service scoping every read to the authenticated company, and tested at the
+route because it is the route that supplies that argument.
+
+**Assignment appears in the transfer list and detail responses now**, not in
+step 5. Without it there is no way to see that a claim took effect, which would
+have left step 4 unverifiable end to end.
