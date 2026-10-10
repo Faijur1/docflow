@@ -262,6 +262,11 @@ class InviteService:
         self._db.table("company_user_invites").update(
             {
                 "password_hash": hash_secret(password),
+                # Recorded separately from the hash, which acceptance discards.
+                # The invariant worth keeping is that a password was chosen
+                # before the invite could be consumed - not that the credential
+                # is still lying around afterwards.
+                "password_set_at": datetime.now(timezone.utc).isoformat(),
                 "otp_hash": hash_otp(otp, invite["id"]),
                 "otp_sent_at": datetime.now(timezone.utc).isoformat(),
                 "otp_expires_at": expires_at.isoformat(),
@@ -290,7 +295,7 @@ class InviteService:
 
         invite = self._resolve(token)
 
-        if not invite.get("otp_hash") or not invite.get("password_hash"):
+        if not invite.get("otp_hash") or not invite.get("password_set_at"):
             raise OtpRequiredError()
 
         self._check_otp(invite, otp)

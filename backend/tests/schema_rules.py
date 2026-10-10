@@ -321,6 +321,46 @@ def _check_transfer_batch_rows(row: dict) -> None:
 
 
 
+def _check_company_user_invites(row: dict) -> None:
+    """Mirrors 0020 and 0022.
+
+    These are here because their absence cost a live failure. The service
+    consumed an invite by setting consumed_at while nulling password_hash, and
+    the real database refused it on a CHECK requiring a consumed invite to
+    still hold a password - two of our own rules contradicting each other. No
+    test noticed, because the stub applied no constraints to this table at all
+    and happily accepted the update.
+    """
+    email = str(row.get("email", ""))
+    if email and email != email.lower():
+        _fail("company_user_invites_email_lowercase", f"email={email!r}")
+    if not _matches(row.get("token_hash"), r"^[a-f0-9]{64}$"):
+        _fail("company_user_invites_token_hash_format")
+
+    password_hash = row.get("password_hash")
+    if password_hash is not None and not str(password_hash).startswith("$"):
+        _fail("company_user_invites_password_hash_format", "not a digest")
+
+    otp_hash = row.get("otp_hash")
+    if otp_hash is not None and not _matches(otp_hash, r"^[a-f0-9]{64}$"):
+        _fail("company_user_invites_otp_hash_format")
+    if otp_hash is not None and row.get("otp_expires_at") is None:
+        _fail("company_user_invites_otp_complete")
+
+    # 0022: checked against the FACT a password was set, not against the hash,
+    # which acceptance discards.
+    if otp_hash is not None and row.get("password_set_at") is None:
+        _fail("company_user_invites_otp_after_password")
+    if row.get("consumed_at") is not None and row.get("password_set_at") is None:
+        _fail("company_user_invites_consumed_after_password")
+
+    for field, limit in (("otp_attempts", 100), ("otp_sends", 100)):
+        value = row.get(field) or 0
+        if value < 0 or value > limit:
+            _fail(f"company_user_invites_{field.split('_')[1]}_sane")
+
+
+
 _RULES = {
     "password_reset_tokens": _check_password_reset_tokens,
     "company_users": _check_company_users,
@@ -336,6 +376,7 @@ _RULES = {
     "transfer_documents": _check_transfer_documents,
     "transfer_batches": _check_transfer_batches,
     "transfer_batch_rows": _check_transfer_batch_rows,
+    "company_user_invites": _check_company_user_invites,
 }
 
 
