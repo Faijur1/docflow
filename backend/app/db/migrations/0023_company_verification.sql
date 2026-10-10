@@ -32,6 +32,16 @@
 -- MANUAL APPROVAL STAYS ON BOTH. The domain check narrows impersonation of a
 -- domain; it is not evidence of a company. So domain_verified_at may be set by
 -- code while status stays pending_verification until a person decides.
+--
+-- RE-RUN THIS FILE AFTER DEPLOYING THE CODE THAT WRITES verification_path
+--
+-- The backfill below is WHERE verification_path IS NULL, so it is safe to run
+-- again and is meant to be. Between this migration landing and the application
+-- deploying, registrations are served by code that does not set the column, and
+-- those companies end up with a NULL path: they cannot prove a domain (the
+-- route refuses them) and they are not in the documents queue either, so they
+-- are stuck until the backfill runs again. Observed on a real registration
+-- during exactly that window.
 -- =============================================================================
 
 
