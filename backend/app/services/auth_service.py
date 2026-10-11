@@ -73,9 +73,37 @@ class AuthContext:
     user_id: UUID | None = None
     user_email: str | None = None
     role: str | None = None
+    # Which branch this person belongs to, read from the CURRENT row rather
+    # than the token - so a transfer between branches applies on the next
+    # request, exactly as a role change does. Null for an API key, and for a
+    # person at a company that does not use branches.
+    location_id: UUID | None = None
 
     def has_scope(self, scope: str) -> bool:
         return scope in self.scopes
+
+    @property
+    def restricted_to_location(self) -> bool:
+        """Whether this caller sees only their own branch's releases.
+
+        Three callers are deliberately unrestricted, and each for a different
+        reason. An API key has no branch, and filtering one would break every
+        integration that exists. An owner or admin bypasses by design - that
+        is the escalation path, and the route by which an untagged employee
+        gets routed at all. And a person with no branch set is at a company
+        that is not using branches, where filtering would empty their list.
+
+        The actor_type arm is belt-and-braces: nothing sets location_id on an
+        API key's context, so the final check already covers it and removing
+        the arm fails no test. It stays because "a key is never restricted"
+        should be stated where it is decided rather than inferred from another
+        constructor three files away.
+        """
+        if self.actor_type != "company_user":
+            return False
+        if (self.role or "") in {"owner", "admin"}:
+            return False
+        return self.location_id is not None
 
 
 class AuthService:

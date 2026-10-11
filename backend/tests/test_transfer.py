@@ -114,6 +114,27 @@ def _assert_unique(table: str, row: dict, rows: list, *, replacing: dict | None 
                 )
 
 
+def _split_top_level(expression: str) -> list[str]:
+    """Split on commas that are not inside parentheses.
+
+    A plain split(",") would tear "and(a.eq.1,b.in.(x,y))" into fragments.
+    """
+    parts, depth, current = [], 0, []
+    for char in expression:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        if char == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    if current:
+        parts.append("".join(current))
+    return [p for p in parts if p]
+
+
 class _Query:
     def __init__(self, store: dict, table: str) -> None:
         self._store = store
@@ -123,6 +144,8 @@ class _Query:
         self._ranges: list[tuple[str, str, str]] = []
         self._order: tuple[str, bool] | None = None
         self._or: list[tuple[str, str]] = []
+        # Each entry is one and(...) group inside the OR.
+        self._or_groups: list[list[tuple]] = []
         self._ilike: tuple[str, str] | None = None
         self._op = "select"
         self._payload: dict = {}
@@ -167,10 +190,37 @@ class _Query:
         return self
 
     def or_(self, expression: str):
-        # Parses the PostgREST form "col.eq.val,col2.eq.val2".
-        for clause in expression.split(","):
+        """Parses the PostgREST form, including one nested and(...).
+
+        Two shapes are used by this codebase:
+
+            col.eq.v,col2.eq.v2
+            col.eq.v,and(col2.eq.v2,col3.in.(a,b,c))
+
+        The nested form is how the location filter says "everything received,
+        plus only the releases for this branch" in ONE query. A stub that
+        ignored the and() would widen the OR to "everything received or
+        anything released", which is precisely the leak the filter exists to
+        prevent - and every test would still pass.
+        """
+        for clause in _split_top_level(expression):
+            if clause.startswith("and(") and clause.endswith(")"):
+                conjunction = []
+                for inner in _split_top_level(clause[4:-1]):
+                    column, op, value = inner.split(".", 2)
+                    if op == "in":
+                        members = {
+                            v for v in value.strip("()").split(",") if v
+                        }
+                        conjunction.append(("in", column, members))
+                    elif op == "eq":
+                        conjunction.append(("eq", column, value))
+                    else:
+                        raise AssertionError(f"stub cannot parse op {op!r}")
+                self._or_groups.append(conjunction)
+                continue
             column, op, value = clause.split(".", 2)
-            assert op == "eq", "stub supports only eq inside or_"
+            assert op == "eq", "stub supports only eq or a nested and() in or_"
             self._or.append((column, value))
         return self
 
@@ -225,8 +275,20 @@ class _Query:
             return False
         if not all(str(row.get(c)) in v for c, v in self._in):
             return False
-        if self._or and not any(row.get(c) == v for c, v in self._or):
-            return False
+        if self._or or self._or_groups:
+            if not (
+                any(row.get(c) == v for c, v in self._or)
+                or any(
+                    all(
+                        str(row.get(col)) in members
+                        if op == "in"
+                        else row.get(col) == members
+                        for op, col, members in group
+                    )
+                    for group in self._or_groups
+                )
+            ):
+                return False
         if self._ilike:
             column, pattern = self._ilike
             value = str(row.get(column) or "").lower()

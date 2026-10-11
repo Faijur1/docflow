@@ -301,6 +301,40 @@ existed and was applied to no endpoint.
 
 Admins bypass the location filter by design; that is the escalation path.
 
+### Corrected while building step 5
+
+**Only the releasing direction is filtered.** This section originally implied
+both. `employees_ref` is keyed to `source_company_id` — the *former* employer —
+so the branch recorded there is a fact about the releasing company's structure.
+It says nothing about which of the *receiving* company's branches should handle
+their own request, and showing it to them would be the D-5 objection again. The
+receiving side therefore sees all of its own requests and divides them with the
+claim queue instead. Routing the receiving side would need a different key
+(`transfers.initiated_by_id` → that user's branch) and is not built.
+
+**Four callers are unrestricted, not one.** An owner or admin bypasses by
+design, as above. An API key has no branch, and filtering one would break every
+integration. A person with no branch is at a company not using branches, where
+filtering would empty their list — which is every company today. Only a
+branch-assigned member is restricted.
+
+**An untagged employee's transfer is visible to owners and admins only.** Null
+means "nobody has said yet", so no branch may assume it is theirs. This is why
+the admin surface below is not optional.
+
+### Surface this step needed that section 6 did not list
+
+- `employees_ref.location_id`, with a **composite foreign key** on
+  `(source_company_id, location_id)` so a branch must belong to the company
+  doing the tagging. Verified against the live database, not just the stub.
+- `GET /employees` and `PUT /employees/{id}/location`, both gated on
+  `locations:manage` (owner/admin). **Reading is gated as tightly as writing:**
+  a list of every former employee and their branch *is* the cross-branch view
+  the filter denies, and obtaining it from another endpoint is how C-1
+  happened.
+- `?untagged=true` as the admin's work queue. Without it, transfers for
+  untagged employees sit unseen by every branch member, with nobody aware.
+
 
 ## 7. Digest notifications
 

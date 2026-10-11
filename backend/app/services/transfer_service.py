@@ -383,23 +383,48 @@ class TransferService:
         status: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        location_id: UUID | None = None,
     ) -> tuple[list[dict], int]:
         """List transfers this company is a party to, in either direction.
 
         The company filter is part of the query, not a post-filter in Python. A
         forgotten post-filter returns other tenants' rows; a filter in the query
         cannot be forgotten silently.
+
+        location_id, when given, restricts the RELEASING direction to employees
+        tagged to that branch. It does not touch the receiving direction: the
+        employee's branch is a fact about the former employer's structure, so
+        it says nothing about which of the receiving company's branches should
+        handle their own request. Callers divide that work with the claim
+        queue instead.
         """
         # Paginate in the QUERY, not in Python. Fetching every row and slicing
         # afterwards meant `total` was silently capped by PostgREST's maximum
         # response size, and memory grew with the size of the tenant.
-        query = (
-            self._db.table("transfers")
-            .select("*", count="exact")
-            .or_(
+        query = self._db.table("transfers").select("*", count="exact")
+
+        allowed: list[str] = []
+        if location_id is None:
+            query = query.or_(
                 f"from_company_id.eq.{company_id},to_company_id.eq.{company_id}"
             )
-        )
+        else:
+            # Everything received, plus only the releases for this branch. Both
+            # halves stay in the query for the reason given above.
+            allowed = self._employee_refs_at_location(company_id, location_id)
+            if allowed:
+                ids = ",".join(allowed)
+                query = query.or_(
+                    f"to_company_id.eq.{company_id},"
+                    f"and(from_company_id.eq.{company_id},"
+                    f"employee_ref_id.in.({ids}))"
+                )
+            else:
+                # No employees tagged to this branch yet, so there is nothing
+                # to release. Narrowing to the receiving side is the honest
+                # result; an empty IN list is not valid syntax to send.
+                query = query.eq("to_company_id", str(company_id))
+
         if status:
             query = query.eq("status", status)
 
@@ -417,6 +442,21 @@ class TransferService:
             if str(company_id) not in (row["from_company_id"], row["to_company_id"]):
                 logger.error(
                     "Tenant filter failure in list_transfers for company %s", company_id
+                )
+                raise NotFoundError()
+            # The same defence for the branch rule. A query builder that
+            # mishandled the nested and() would widen this silently, and the
+            # rows it leaked would look entirely ordinary.
+            if (
+                location_id is not None
+                and row["from_company_id"] == str(company_id)
+                and row["employee_ref_id"] not in allowed
+            ):
+                logger.error(
+                    "Location filter failure in list_transfers for company %s "
+                    "at branch %s",
+                    company_id,
+                    location_id,
                 )
                 raise NotFoundError()
 
@@ -500,9 +540,16 @@ class TransferService:
 
         return rows
 
-    def get_transfer(self, *, transfer_id: UUID, company_id: UUID) -> dict:
+    def get_transfer(
+        self,
+        *,
+        transfer_id: UUID,
+        company_id: UUID,
+        location_id: UUID | None = None,
+    ) -> dict:
         """Fetch one transfer, enriched with consent state and receipts."""
         transfer = self._get_transfer_as_party(transfer_id, company_id)
+        self._assert_location_scope(transfer, company_id, location_id)
 
         grant = self._get_active_grant(transfer_id)
         # An explicit projection, not select("*"). This row carries the wrapped
@@ -1407,6 +1454,59 @@ class TransferService:
             .eq("id", str(transfer_id))
             .execute()
         )
+
+    def _employee_refs_at_location(
+        self, company_id: UUID, location_id: UUID
+    ) -> list[str]:
+        """This company's former employees tagged to one branch.
+
+        The source_company_id predicate is defence in depth, not the control.
+        A guessed branch id belonging to another company would return their
+        employees' ids, but the transfer query then requires
+        from_company_id = this company - and an employees_ref row's
+        source_company_id IS the releasing company, so those ids can never
+        match a transfer this company released. Removing this predicate does
+        not open a leak, which is why no test fails when it goes; it stays
+        because it costs nothing and the reasoning above is a property of the
+        current data model rather than a guarantee.
+        """
+        rows = (
+            self._db.table("employees_ref")
+            .select("id")
+            .eq("source_company_id", str(company_id))
+            .eq("location_id", str(location_id))
+            .execute()
+        ).data
+        return [str(r["id"]) for r in rows]
+
+    def _assert_location_scope(
+        self, transfer: dict, company_id: UUID, location_id: UUID | None
+    ) -> None:
+        """The branch rule, applied to a transfer fetched by its id.
+
+        This is the part most likely to be missed, and the failure is a member
+        of one branch reading another branch's transfer by direct id - which no
+        test of the list view would notice. C-1 was exactly this: a gate that
+        existed and was applied to no endpoint.
+
+        Only the releasing direction is restricted; see list_transfers.
+        """
+        if location_id is None:
+            return
+        if transfer["from_company_id"] != str(company_id):
+            return
+
+        allowed = self._employee_refs_at_location(company_id, location_id)
+        if transfer["employee_ref_id"] not in allowed:
+            logger.warning(
+                "User at branch %s attempted access to transfer %s released "
+                "for another branch",
+                location_id,
+                transfer["id"],
+            )
+            # NotFound, matching the tenant rule: a 403 would confirm that a
+            # transfer exists for an employee of a branch they cannot see.
+            raise NotFoundError("Transfer not found.")
 
     def _get_transfer_as_party(self, transfer_id: UUID, company_id: UUID) -> dict:
         """Fetch a transfer, or raise NotFound if the caller is not a party.

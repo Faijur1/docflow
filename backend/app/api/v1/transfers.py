@@ -230,6 +230,12 @@ def list_transfers(
         status=status_filter,
         limit=limit,
         offset=offset,
+        # Only for a branch-assigned member. An API key, an owner and an admin
+        # are unrestricted, each for a different reason - see
+        # AuthContext.restricted_to_location.
+        location_id=(
+            context.location_id if context.restricted_to_location else None
+        ),
     )
     # One query for the page, scoped to the authenticated company - so a row
     # carries this company's own claim and never the counterparty's.
@@ -266,7 +272,15 @@ def get_transfer(
     does not exist.
     """
     return TransferPublic(
-        **service.get_transfer(transfer_id=transfer_id, company_id=context.company_id),
+        **service.get_transfer(
+            transfer_id=transfer_id,
+            company_id=context.company_id,
+            # The same restriction as the list. Applying it to the list alone
+            # would leave the direct-id route open, which is the C-1 shape.
+            location_id=(
+                context.location_id if context.restricted_to_location else None
+            ),
+        ),
         assignment=assignments.for_transfer(
             transfer_id=transfer_id, company_id=context.company_id
         ),

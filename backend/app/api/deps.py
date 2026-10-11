@@ -204,6 +204,9 @@ def _context_from_session(
         user_id=UUID(user["id"]),
         user_email=user["email"],
         role=user["role"],
+        location_id=(
+            UUID(user["location_id"]) if user.get("location_id") else None
+        ),
     )
 
 

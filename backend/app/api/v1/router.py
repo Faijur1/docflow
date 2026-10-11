@@ -12,6 +12,7 @@ from app.api.v1 import (
     auth,
     consent,
     domain_verification,
+    employees,
     health,
     internal,
     invites,
@@ -38,5 +39,8 @@ api_router.include_router(
     locations.router, prefix="/companies", tags=["locations"]
 )
 api_router.include_router(audit.router, prefix="/audit", tags=["audit"])
+api_router.include_router(
+    employees.router, prefix="/employees", tags=["employees"]
+)
 api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
 api_router.include_router(internal.router, prefix="/internal", tags=["internal"])

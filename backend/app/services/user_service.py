@@ -265,7 +265,13 @@ class UserService:
         """Re-read a user on every request, so a disabled account stops working."""
         rows = (
             self._db.table("company_users")
-            .select("id,company_id,email,full_name,role,disabled_at,sessions_valid_from")
+            # location_id is part of the authenticated identity: without it in
+            # this projection the location filter reads None for everybody and
+            # silently lets every branch see every release.
+            .select(
+                "id,company_id,email,full_name,role,disabled_at,"
+                "sessions_valid_from,location_id"
+            )
             .eq("id", str(user_id))
             .limit(1)
             .execute()
