@@ -65,6 +65,11 @@ const TABS = [
 
 const PAGE_SIZE = 25;
 
+// Roles that may manage the company itself rather than just its transfers.
+// Mirrors the API's `locations:manage` and `users:manage`, which belong to
+// owner and admin alone.
+const MANAGING_ROLES = new Set(["owner", "admin"]);
+
 export default function DashboardPage() {
   const router = useRouter();
   const [session, setSession] = useState<Session | null>(null);
@@ -135,8 +140,30 @@ export default function DashboardPage() {
           <PageTitle>{session.company_name}</PageTitle>
           <Prose>
             Signed in as {session.user?.email ?? "your account"}
-            {session.user?.role ? ` (${session.user.role})` : ""}.
+            {session.user?.role ? ` (${session.user.role})` : ""}
+            {/*
+              The branch, when there is one. A member assigned to a branch sees
+              only that branch's releases, so naming it here is what makes a
+              short list legible rather than looking like missing data.
+            */}
+            {session.user?.location_name
+              ? ` — ${session.user.location_name} branch`
+              : ""}
+            .
           </Prose>
+          {/*
+            Owner/admin only. The API refuses `locations:manage` to a member
+            regardless; hiding the link spares them a 403 they cannot act on,
+            and is not itself a control.
+          */}
+          {MANAGING_ROLES.has(session.user?.role ?? "") && (
+            <Link
+              href="/dashboard/branches"
+              className="inline-block text-[15px] text-muted underline hover:no-underline"
+            >
+              Manage branches
+            </Link>
+          )}
         </div>
 
         {!verified && <PendingBanner status={session.company_status} />}

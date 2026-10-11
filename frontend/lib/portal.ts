@@ -139,6 +139,15 @@ export interface SessionUser {
   email: string;
   full_name: string;
   role: string;
+  /**
+   * The branch this person belongs to, when their company uses branches.
+   *
+   * The portal needs it for more than a label. A member assigned to a branch
+   * sees only that branch's releases, so a short list has to be explained; an
+   * unexplained empty table reads as a broken product rather than a policy.
+   */
+  location_id: string | null;
+  location_name: string | null;
 }
 
 export interface Session {
@@ -837,4 +846,76 @@ export function confirmInvite(
     method: "POST",
     body: JSON.stringify({ otp }),
   });
+}
+
+
+// -----------------------------------------------------------------------------
+// Branches
+// -----------------------------------------------------------------------------
+// Owner/admin only, enforced by `locations:manage` on the API. The portal hides
+// the page from a member to avoid an unexplained 403, which is a courtesy and
+// not a control.
+
+export interface Branch {
+  id: string;
+  name: string;
+  code: string | null;
+  /**
+   * When the branch was retired from pickers, or null while it is in use.
+   *
+   * A timestamp rather than a boolean, matching the API: the branch is never
+   * deleted, because users and employees reference it and those references
+   * describe how past transfers were handled.
+   */
+  archived_at: string | null;
+  created_at: string;
+}
+
+export interface BranchList {
+  locations: Branch[];
+  total: number;
+}
+
+/**
+ * Every branch, including archived ones.
+ *
+ * Archived branches are returned deliberately: they still appear on employees
+ * and users tagged before the branch closed, so hiding them would leave those
+ * references looking broken.
+ */
+export function listBranches(): Promise<BranchList> {
+  return call<BranchList>("/api/v1/companies/locations");
+}
+
+export function createBranch(input: {
+  name: string;
+  code?: string | null;
+}): Promise<Branch> {
+  return call<Branch>("/api/v1/companies/locations", {
+    method: "POST",
+    body: JSON.stringify({
+      name: input.name,
+      // Omitted rather than null when blank: the API treats a missing code as
+      // "no code" and a null as the same, but sending the field only when it
+      // has a value keeps the request honest about what was asked for.
+      ...(input.code ? { code: input.code } : {}),
+    }),
+  });
+}
+
+/**
+ * Rename, recode, archive or restore. Never delete.
+ *
+ * Only the fields given are changed, so this is also how a branch is archived
+ * (`archived: true`) and restored (`archived: false`) without touching its
+ * name.
+ */
+export function updateBranch(
+  branchId: string,
+  changes: { name?: string; code?: string | null; archived?: boolean },
+): Promise<Branch> {
+  return call<Branch>(
+    `/api/v1/companies/locations/${encodeURIComponent(branchId)}`,
+    { method: "PATCH", body: JSON.stringify(changes) },
+  );
 }
