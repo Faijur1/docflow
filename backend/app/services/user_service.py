@@ -98,6 +98,11 @@ class AuthenticatedUser:
     company_id: UUID | None
     company_status: str | None
     company_name: str | None
+    # Which branch they belong to, so the portal can both label the shell and
+    # explain a filtered list. None for a platform admin, and for anyone at a
+    # company that does not use branches.
+    location_id: UUID | None = None
+    location_name: str | None = None
 
 
 class UserService:
@@ -233,6 +238,7 @@ class UserService:
             logger.error("Company user %s has no company row", row["id"])
             raise InvalidCredentialsError
 
+        location_id = row.get("location_id")
         return AuthenticatedUser(
             id=UUID(row["id"]),
             email=row["email"],
@@ -241,7 +247,76 @@ class UserService:
             company_id=UUID(company[0]["id"]),
             company_status=company[0]["status"],
             company_name=company[0]["legal_name"],
+            location_id=UUID(location_id) if location_id else None,
+            location_name=self.branch_name(
+                UUID(company[0]["id"]), UUID(location_id)
+            ) if location_id else None,
         )
+
+    def branch_name(self, company_id: UUID, location_id: UUID) -> str | None:
+        """The branch's display name, scoped to the company.
+
+        Scoped even though the id came from the user's own row: a lookup that
+        matched on id alone would return another company's branch name if the
+        two ever disagreed, and a name is the one part of this that gets shown
+        to a person.
+        """
+        rows = (
+            self._db.table("company_locations")
+            .select("name")
+            .eq("id", str(location_id))
+            .eq("company_id", str(company_id))
+            .limit(1)
+            .execute()
+        ).data
+        return rows[0]["name"] if rows else None
+
+    def list_company_users(self, company_id: UUID) -> list[dict]:
+        """Everyone with an account at this company.
+
+        An explicit projection, never select("*"): the row carries
+        password_hash, failed_attempts, locked_until and sessions_valid_from,
+        and a response model that happened to drop them would be a protection
+        that holds only until somebody adds a field.
+        """
+        rows = (
+            self._db.table("company_users")
+            .select(
+                "id,email,full_name,role,location_id,disabled_at,"
+                "email_verified_at,last_login_at,created_at"
+            )
+            .eq("company_id", str(company_id))
+            .order("created_at", desc=False)
+            .execute()
+        ).data
+
+        names = {
+            str(r["id"]): r["name"]
+            for r in (
+                self._db.table("company_locations")
+                .select("id,name")
+                .eq("company_id", str(company_id))
+                .execute()
+            ).data
+        }
+        return [
+            {
+                "id": r["id"],
+                "email": r["email"],
+                "full_name": r["full_name"],
+                "role": r["role"],
+                "location_id": r.get("location_id"),
+                "location_name": names.get(str(r.get("location_id")))
+                if r.get("location_id")
+                else None,
+                # A disabled account cannot sign in. Shown so an admin can see
+                # why somebody is not working rather than guessing.
+                "disabled": bool(r.get("disabled_at")),
+                "email_verified": bool(r.get("email_verified_at")),
+                "last_login_at": r.get("last_login_at"),
+            }
+            for r in rows
+        ]
 
     def authenticate_platform_admin(
         self, *, email: str, password: str

@@ -100,6 +100,78 @@ class InviteService:
     # Creating
     # =========================================================================
 
+    def list_invites(self, company_id: UUID) -> list[dict]:
+        """Invitations this company has issued, newest first.
+
+        WHAT THIS MUST NEVER RETURN
+        ---------------------------
+        token_hash, otp_hash and password_hash. The first two are the
+        credentials that let a stranger create an account against this
+        invitation; the third is a person's password. None of them are read
+        here at all, so the projection is the control rather than the
+        response model.
+
+        The STATUS is derived rather than stored, because the lifecycle lives
+        across four columns and an admin needs one word for it.
+        """
+        rows = (
+            self._db.table("company_user_invites")
+            .select(
+                "id,email,full_name,role,location_id,expires_at,created_at,"
+                "password_set_at,consumed_at,invalidated_at,invalidation_reason"
+            )
+            .eq("company_id", str(company_id))
+            .order("created_at", desc=True)
+            .execute()
+        ).data
+
+        names = {
+            str(r["id"]): r["name"]
+            for r in (
+                self._db.table("company_locations")
+                .select("id,name")
+                .eq("company_id", str(company_id))
+                .execute()
+            ).data
+        }
+        now = datetime.now(timezone.utc).isoformat()
+
+        return [
+            {
+                "id": r["id"],
+                "email": r["email"],
+                "full_name": r["full_name"],
+                "role": r["role"],
+                "location_id": r.get("location_id"),
+                "location_name": names.get(str(r.get("location_id")))
+                if r.get("location_id")
+                else None,
+                "expires_at": r["expires_at"],
+                "created_at": r["created_at"],
+                "status": self._status_of(r, now),
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def _status_of(row: dict, now: str) -> str:
+        """One word for a lifecycle spread across four columns.
+
+        Order matters. An accepted invitation whose expiry has since passed is
+        accepted, not expired - reporting otherwise would suggest the account
+        does not exist.
+        """
+        if row.get("consumed_at"):
+            return "accepted"
+        if row.get("invalidated_at"):
+            return "cancelled"
+        if str(row.get("expires_at") or "") <= now:
+            return "expired"
+        if row.get("password_set_at"):
+            # Password set, waiting on the emailed code.
+            return "awaiting_code"
+        return "pending"
+
     def create_invite(
         self,
         *,

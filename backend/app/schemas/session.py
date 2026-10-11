@@ -33,6 +33,12 @@ class SessionUser(BaseModel):
     email: str
     full_name: str
     role: str
+    # The branch, so the portal can label the shell and - more importantly -
+    # explain a short list. A member assigned to a branch sees only that
+    # branch's releases, and an interface that showed an unexplained empty
+    # table would read as a broken product.
+    location_id: UUID | None = None
+    location_name: str | None = None
 
 
 class SessionResponse(BaseModel):
@@ -63,3 +69,30 @@ class CompanyUserCreate(BaseModel):
     @classmethod
     def _normalize(cls, value: str) -> str:
         return normalize_email(value)
+
+
+class CompanyUserPublic(BaseModel):
+    """A colleague, as an admin managing the company needs to see them.
+
+    No password hash, no lockout counters, no session cutoff. The service
+    projects those away before this model is ever constructed, so this is the
+    second barrier rather than the only one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    email: str
+    full_name: str
+    role: str
+    location_id: UUID | None = None
+    location_name: str | None = None
+    disabled: bool = False
+    email_verified: bool = False
+    last_login_at: datetime | None = None
+
+
+class CompanyUserListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    users: list[CompanyUserPublic] = Field(default_factory=list)

@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import logging
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response, status
 
 from app.api.deps import (
+    require_verified_company,
+    RequireScope,
     CurrentCompany,
     get_audit_service,
     get_user_service,
@@ -23,6 +26,8 @@ from app.api.deps import (
 from app.core.rate_limit import RateLimit
 from app.core.sessions import cookie_name, cookie_settings, issue_session
 from app.schemas.session import (
+    CompanyUserListResponse,
+    CompanyUserPublic,
     LoginRequest,
     SessionResponse,
     SessionUser,
@@ -97,6 +102,8 @@ def login(
             email=user.email,
             full_name=user.full_name,
             role=user.role,
+            location_id=user.location_id,
+            location_name=user.location_name,
         ),
         company_id=user.company_id,
         company_name=user.company_name or "",
@@ -132,20 +139,39 @@ def logout(response: Response) -> None:
     response_model=SessionResponse,
     summary="Describe the current session",
 )
-def read_session_endpoint(context: CurrentCompany) -> SessionResponse:
+def read_session_endpoint(
+    context: CurrentCompany,
+    user_service: Annotated[UserService, Depends(get_user_service)],
+) -> SessionResponse:
     """What the portal calls on load to decide whether someone is signed in.
 
     Works for an API key too, in which case the user block is absent - the
     portal only ever uses the session path, but the endpoint does not need to
     care which credential arrived.
+
+    The user row is loaded rather than assembled from the context alone.
+    AuthContext carries no full_name, so this previously returned an empty
+    string on every reload: the shell had a name immediately after signing in
+    and lost it on refresh. The branch name needs a lookup regardless.
     """
+    profile = (
+        user_service.load_company_user(context.user_id) if context.user_id else None
+    )
+    location_id = (profile or {}).get("location_id")
+
     return SessionResponse(
         user=(
             SessionUser(
                 id=context.user_id,
                 email=context.user_email or "",
-                full_name="",
+                full_name=(profile or {}).get("full_name") or "",
                 role=context.role or "",
+                location_id=location_id,
+                location_name=(
+                    user_service.branch_name(context.company_id, UUID(location_id))
+                    if location_id
+                    else None
+                ),
             )
             if context.user_id
             else None
@@ -154,4 +180,28 @@ def read_session_endpoint(context: CurrentCompany) -> SessionResponse:
         company_name=context.company_name,
         company_status=context.company_status,
         expires_at=None,
+    )
+
+
+@router.get(
+    "/users",
+    response_model=CompanyUserListResponse,
+    summary="List the people with an account at this company",
+    dependencies=[Depends(require_verified_company)],
+)
+def list_company_users(
+    context: Annotated[CurrentCompany, Depends(RequireScope("users:manage"))],
+    user_service: Annotated[UserService, Depends(get_user_service)],
+) -> CompanyUserListResponse:
+    """Same gate as inviting somebody: `users:manage`, so owner and admin only.
+
+    A member must not have this. It lists every colleague with their branch,
+    which is the cross-branch picture that transfer routing exists to withhold
+    from them - obtaining it from a different endpoint is how C-1 happened.
+    """
+    return CompanyUserListResponse(
+        users=[
+            CompanyUserPublic(**row)
+            for row in user_service.list_company_users(context.company_id)
+        ]
     )

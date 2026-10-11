@@ -35,6 +35,8 @@ from app.core.config import settings
 from app.core.rate_limit import RateLimit
 from app.schemas.invite import (
     InviteAcceptedResponse,
+    InviteListResponse,
+    InviteSummary,
     InviteCreateRequest,
     InviteCreatedResponse,
     InvitePasswordRequest,
@@ -84,6 +86,30 @@ def _request_id(request: Request) -> str | None:
 # -----------------------------------------------------------------------------
 # For the company
 # -----------------------------------------------------------------------------
+
+
+@router.get(
+    "/invites",
+    response_model=InviteListResponse,
+    summary="List invitations this company has issued",
+    dependencies=[Depends(require_verified_company)],
+)
+def list_invites(
+    context: Annotated[CurrentCompany, Depends(RequireScope("users:manage"))],
+    service: InviteDep,
+) -> InviteListResponse:
+    """Same gate as sending one.
+
+    Without this an admin cannot see who has been invited, which invitations
+    are still outstanding, or whether somebody is stuck between setting a
+    password and entering the code - the state the live test of step 2 landed
+    in. The response carries no token and no code.
+    """
+    return InviteListResponse(
+        invites=[
+            InviteSummary(**row) for row in service.list_invites(context.company_id)
+        ]
+    )
 
 
 @router.post(

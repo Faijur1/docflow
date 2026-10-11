@@ -96,3 +96,31 @@ class InviteAcceptedResponse(BaseModel):
     email: EmailStr
     full_name: str
     role: str
+
+
+class InviteSummary(BaseModel):
+    """An invitation as the admin who sent it needs to see it.
+
+    Carries no token and no code. Those are the credentials that let a holder
+    create an account against this invitation, and an admin listing does not
+    need them - resending is a separate action that mints a fresh one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    email: EmailStr
+    full_name: str
+    role: str
+    location_id: UUID | None = None
+    location_name: str | None = None
+    # pending | awaiting_code | accepted | expired | cancelled
+    status: str
+    expires_at: datetime
+    created_at: datetime
+
+
+class InviteListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    invites: list[InviteSummary] = Field(default_factory=list)
