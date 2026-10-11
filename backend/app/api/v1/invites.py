@@ -142,7 +142,11 @@ def create_invite(
         full_name=payload.full_name,
         role=payload.role,
         location_id=payload.location_id,
-        invited_by=context.actor_id,
+        actor_type=context.actor_type,
+        actor_id=context.actor_id,
+        # The person, not the credential. None for an API key, which has
+        # nobody behind it to name as the inviter.
+        invited_by=context.user_id,
         inviter_name=context.user_email,
         company_name=context.company_name,
         request_id=_request_id(request),

@@ -180,6 +180,18 @@ class InviteService:
         full_name: str,
         role: str = "member",
         location_id: UUID | None = None,
+        # WHO ACTED, for the audit trail: a user id or an API key id, and the
+        # caller already knows which. Separate from invited_by because
+        # audit_log describes credentials and invited_by describes people.
+        # No defaults. "company_user" with no actor_id is the one pair
+        # audit_log refuses outright, and a default that can produce it is a
+        # trap - AuditService never raises, so the entry would simply be lost.
+        actor_type: str,
+        actor_id: UUID | None,
+        # WHICH PERSON invited them, or None when a key did. Writing a key's
+        # id here would put a value into a column meaning "colleague" that no
+        # company_users row will ever match, and there is no foreign key to
+        # object.
         invited_by: UUID | None = None,
         inviter_name: str | None = None,
         company_name: str | None = None,
@@ -208,8 +220,8 @@ class InviteService:
                 company_id,
             )
             self._audit.record(
-                actor_type="company_user",
-                actor_id=invited_by,
+                actor_type=actor_type,
+                actor_id=actor_id,
                 action="invite.skipped_existing_account",
                 entity_type="company_user_invite",
                 company_id=company_id,
@@ -265,8 +277,8 @@ class InviteService:
             raise
 
         self._audit.record(
-            actor_type="company_user",
-            actor_id=invited_by,
+            actor_type=actor_type,
+            actor_id=actor_id,
             action="invite.created",
             entity_type="company_user_invite",
             entity_id=invite["id"],

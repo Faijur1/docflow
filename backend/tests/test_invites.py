@@ -68,6 +68,12 @@ def invite(service: InviteService, email: str = "new.person@example.com",
         full_name="New Person",
         role=role,
         location_id=location_id,
+        # The acting credential, and separately the person. They travel
+        # together because audit_log refuses a company_user with no id, and
+        # apart because invited_by names a colleague while actor_* names
+        # whatever authenticated.
+        actor_type="company_user",
+        actor_id=ACTOR,
         invited_by=ACTOR,
         inviter_name="boss@example.com",
         company_name="New Co",

@@ -299,3 +299,69 @@ def test_a_weak_password_is_refused_by_the_shared_policy(client, notifier) -> No
     )
 
     assert response.status_code == 422
+
+
+# -----------------------------------------------------------------------------
+# What the audit trail says about WHO invited somebody
+# -----------------------------------------------------------------------------
+
+
+def _key_context() -> AuthContext:
+    """An API key granted users:manage.
+
+    Outside DEFAULT_SCOPES but grantable explicitly, so this is a caller that
+    can exist rather than a hypothetical one.
+    """
+    return AuthContext(
+        company_id=uuid.UUID(NEW_CO),
+        company_name="New Co",
+        company_status="verified",
+        scopes=frozenset({"transfers:read", "users:manage"}),
+        actor_type="api_client",
+        actor_id=uuid.uuid4(),
+        # A key has nobody behind it.
+        user_id=None,
+        user_email=None,
+        role=None,
+    )
+
+
+def test_a_key_is_not_recorded_as_the_person_who_invited(client, stub) -> None:
+    """Two columns, two meanings, and they were being conflated.
+
+    actor_type was hardcoded to "company_user" while actor_id received
+    context.actor_id - which both credential paths always set. So a key-driven
+    invitation was audited as a person, and the key's id was written to
+    invited_by, a column meaning "which colleague invited them" that has no
+    foreign key to object. Same defect as eec2cb5, in a different service.
+    """
+    # Build through the fixture first - its factory assigns the auth override
+    # itself, so setting the key context beforehand would simply be replaced.
+    http = client("owner")
+    app.dependency_overrides[get_auth_context] = _key_context
+    response = http.post(
+        "/api/v1/auth/invites",
+        json={"email": "fresh.person@example.com", "full_name": "Fresh Person"},
+    )
+
+    assert response.status_code == 202, response.text
+
+    entries = [r for r in stub.store["audit_log"] if r["action"] == "invite.created"]
+    assert entries, "the invitation was not audited at all"
+    assert entries[-1]["actor_type"] == "api_client"
+
+    invites = stub.store["company_user_invites"]
+    assert invites, "no invitation was created"
+    # Nobody to name, so the column is empty rather than holding a key id.
+    assert invites[-1]["invited_by"] is None
+
+
+def test_a_person_is_still_recorded_as_the_inviter(client, stub) -> None:
+    client("owner").post(
+        "/api/v1/auth/invites",
+        json={"email": "other.person@example.com", "full_name": "Other Person"},
+    )
+
+    entries = [r for r in stub.store["audit_log"] if r["action"] == "invite.created"]
+    assert entries[-1]["actor_type"] == "company_user"
+    assert stub.store["company_user_invites"][-1]["invited_by"] is not None
