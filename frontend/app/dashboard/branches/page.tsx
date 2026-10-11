@@ -252,10 +252,21 @@ function AddBranch({
       <form onSubmit={submit} className="space-y-4">
         <SectionTitle>Add a branch</SectionTitle>
 
+        {/*
+          The hint is OUTSIDE the label and referenced with aria-describedby.
+          Nested inside it, the label's text content is the whole thing, so
+          the input's accessible name became "Name What your team calls this
+          place. Names must differ from each other." - which is what a screen
+          reader announces on focus.
+        */}
         <div className="grid gap-4 sm:grid-cols-2">
-          <label className="block space-y-1.5">
-            <span className="text-[15px] font-medium">Name</span>
+          <div className="space-y-1.5">
+            <label htmlFor="add-branch-name" className="block text-[15px] font-medium">
+              Name
+            </label>
             <input
+              id="add-branch-name"
+              aria-describedby="add-branch-name-hint"
               type="text"
               value={name}
               onChange={(event) => setName(event.target.value)}
@@ -264,17 +275,19 @@ function AddBranch({
               placeholder="Mumbai"
               className="min-h-[44px] w-full rounded-md border border-line px-3 py-2 text-[15px]"
             />
-            <span className="block text-[13px] text-muted">
+            <span id="add-branch-name-hint" className="block text-[13px] text-muted">
               What your team calls this place. Names must differ from each
               other.
             </span>
-          </label>
+          </div>
 
-          <label className="block space-y-1.5">
-            <span className="text-[15px] font-medium">
-              Short code <span className="text-muted">(optional)</span>
-            </span>
+          <div className="space-y-1.5">
+            <label htmlFor="add-branch-code" className="block text-[15px] font-medium">
+              Short code <span className="font-normal text-muted">(optional)</span>
+            </label>
             <input
+              id="add-branch-code"
+              aria-describedby="add-branch-code-hint"
               type="text"
               value={code}
               onChange={(event) => setCode(event.target.value)}
@@ -282,10 +295,10 @@ function AddBranch({
               placeholder="BLR"
               className="min-h-[44px] w-full rounded-md border border-line px-3 py-2 text-[15px]"
             />
-            <span className="block text-[13px] text-muted">
+            <span id="add-branch-code-hint" className="block text-[13px] text-muted">
               Useful if you already have codes for your sites.
             </span>
-          </label>
+          </div>
         </div>
 
         {/*
@@ -469,10 +482,19 @@ function BranchRow({
     return (
       <li className="py-4">
         <form onSubmit={save} className="space-y-3">
+          {/* Ids are scoped to the branch: two rows open at once would
+              otherwise share an id, and a label would point at whichever
+              input the browser found first. */}
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="block space-y-1.5">
-              <span className="text-[15px] font-medium">Name</span>
+            <div className="space-y-1.5">
+              <label
+                htmlFor={`branch-${branch.id}-name`}
+                className="block text-[15px] font-medium"
+              >
+                Name
+              </label>
               <input
+                id={`branch-${branch.id}-name`}
                 type="text"
                 value={name}
                 onChange={(event) => setName(event.target.value)}
@@ -480,19 +502,23 @@ function BranchRow({
                 required
                 className="min-h-[44px] w-full rounded-md border border-line px-3 py-2 text-[15px]"
               />
-            </label>
-            <label className="block space-y-1.5">
-              <span className="text-[15px] font-medium">
-                Short code <span className="text-muted">(optional)</span>
-              </span>
+            </div>
+            <div className="space-y-1.5">
+              <label
+                htmlFor={`branch-${branch.id}-code`}
+                className="block text-[15px] font-medium"
+              >
+                Short code <span className="font-normal text-muted">(optional)</span>
+              </label>
               <input
+                id={`branch-${branch.id}-code`}
                 type="text"
                 value={code}
                 onChange={(event) => setCode(event.target.value)}
                 maxLength={32}
                 className="min-h-[44px] w-full rounded-md border border-line px-3 py-2 text-[15px]"
               />
-            </label>
+            </div>
           </div>
           {feedback && (
             <Notice tone={feedback.tone} live>
