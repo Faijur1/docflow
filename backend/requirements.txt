@@ -16,7 +16,14 @@ email-validator==2.2.0
 supabase==2.31.0
 
 # --- Auth & crypto ---
-pyjwt==2.13.0
+# 2.13.0 carried 14 advisories. None were reachable here - HS256 with
+# algorithms pinned, a fresh options dict per call, no PyJWKClient, no
+# from_jwk, and SECRET_KEY is never attacker-influenced - and the one that
+# looked reachable (uncaught RecursionError on a nested header) is stopped by
+# read_session's 4096-byte cap, which was verified by trying it. Upgraded
+# anyway: that cap is a length limit that happens to hold, not a defence
+# against this.
+pyjwt==2.15.1
 argon2-cffi==23.1.0
 
 # --- HTTP client (HR system connectors) ---
