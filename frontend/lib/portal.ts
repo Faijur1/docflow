@@ -919,3 +919,126 @@ export function updateBranch(
     { method: "PATCH", body: JSON.stringify(changes) },
   );
 }
+
+
+// -----------------------------------------------------------------------------
+// The team: invitations and colleagues
+// -----------------------------------------------------------------------------
+// Every route here needs `users:manage`, which only owner and admin carry - so
+// unlike branches, a member cannot READ any of it either. A page that fetched
+// anyway would show them a 403 under an explanation they had already read.
+
+export interface Invitation {
+  id: string;
+  email: string;
+  full_name: string;
+  role: string;
+  location_id: string | null;
+  location_name: string | null;
+  /** pending | awaiting_code | accepted | expired | cancelled */
+  status: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface InvitationList {
+  invites: Invitation[];
+}
+
+export interface Colleague {
+  id: string;
+  email: string;
+  full_name: string;
+  role: string;
+  location_id: string | null;
+  location_name: string | null;
+  /** Cannot sign in. Takes effect on their next request, not their next login. */
+  disabled: boolean;
+  email_verified: boolean;
+  last_login_at: string | null;
+}
+
+export interface ColleagueList {
+  users: Colleague[];
+}
+
+export function listInvitations(): Promise<InvitationList> {
+  return call<InvitationList>("/api/v1/auth/invites");
+}
+
+export function listColleagues(): Promise<ColleagueList> {
+  return call<ColleagueList>("/api/v1/auth/users");
+}
+
+/**
+ * Invite somebody.
+ *
+ * The response deliberately says nothing about whether an invitation was
+ * actually created: an address that already has an account produces the same
+ * answer, because emails are unique platform-wide and saying otherwise would
+ * let one company discover where a person works. So the caller gets a message
+ * to show and nothing to assert on - and the interface must not promise more
+ * than the API did.
+ */
+export function inviteColleague(input: {
+  email: string;
+  full_name: string;
+  role: "admin" | "member";
+  location_id?: string | null;
+}): Promise<{ message: string }> {
+  return call<{ message: string }>("/api/v1/auth/invites", {
+    method: "POST",
+    body: JSON.stringify({
+      email: input.email,
+      full_name: input.full_name,
+      role: input.role,
+      // Omitted rather than null when no branch was chosen, so the request
+      // says "none was given" rather than "set it to nothing".
+      ...(input.location_id ? { location_id: input.location_id } : {}),
+    }),
+  });
+}
+
+/** Withdraw an outstanding invitation. Invalidates it; never deletes. */
+export function revokeInvitation(inviteId: string): Promise<Invitation> {
+  return call<Invitation>(
+    `/api/v1/auth/invites/${encodeURIComponent(inviteId)}/revoke`,
+    { method: "POST", body: JSON.stringify({}) },
+  );
+}
+
+/**
+ * Change a colleague's role, their branch, or both.
+ *
+ * Send `location_id` only when it should change. Omitting it means "leave the
+ * branch alone"; sending null means "clear it". The two are different requests
+ * and the API distinguishes them by whether the field is present, so a caller
+ * that always sent it would unroute somebody on every role edit.
+ */
+export function updateColleague(
+  userId: string,
+  changes: { role?: "admin" | "member"; location_id?: string | null },
+): Promise<Colleague> {
+  return call<Colleague>(`/api/v1/auth/users/${encodeURIComponent(userId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(changes),
+  });
+}
+
+/** Stop or restore access. Effective on their next request. */
+export function setColleagueDisabled(
+  userId: string,
+  disabled: boolean,
+  reason?: string | null,
+): Promise<Colleague> {
+  return call<Colleague>(
+    `/api/v1/auth/users/${encodeURIComponent(userId)}/disabled`,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        disabled,
+        ...(reason ? { reason } : {}),
+      }),
+    },
+  );
+}

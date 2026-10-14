@@ -157,12 +157,20 @@ export default function DashboardPage() {
             and is not itself a control.
           */}
           {MANAGING_ROLES.has(session.user?.role ?? "") && (
-            <Link
-              href="/dashboard/branches"
-              className="inline-block text-[15px] text-muted underline hover:no-underline"
-            >
-              Manage branches
-            </Link>
+            <div className="flex flex-wrap gap-4">
+              <Link
+                href="/dashboard/team"
+                className="text-[15px] text-muted underline hover:no-underline"
+              >
+                People
+              </Link>
+              <Link
+                href="/dashboard/branches"
+                className="text-[15px] text-muted underline hover:no-underline"
+              >
+                Branches
+              </Link>
+            </div>
           )}
         </div>
 
