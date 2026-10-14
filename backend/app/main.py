@@ -45,7 +45,15 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.BACKEND_CORS_ORIGINS,  # explicit origins, never "*"
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        # Every verb the API actually serves must be listed. PUT was missing
+        # while two routes used it, and Starlette answers such a preflight
+        # with 400 "Disallowed method" - which a browser reports only as a
+        # generic network failure, so the portal said "we couldn't reach the
+        # service" about an endpoint that was running and correct. Kept
+        # explicit rather than derived from the routes, because widening what
+        # a browser may call should be a decision; a conformance test pins the
+        # list against the app's own routes (see test_auth.py).
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         # CSRF_HEADER is imported rather than spelled out: the portal sends it
         # on every request, and a preflight naming a header that is not in
         # this list is refused with "Disallowed CORS headers" - a 400 the

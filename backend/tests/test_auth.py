@@ -931,3 +931,45 @@ def test_a_free_provider_registration_without_documents_is_refused() -> None:
         )
 
     assert "GSTIN or CIN" in str(caught.value)
+
+
+def test_every_method_the_api_serves_survives_a_preflight(client: TestClient) -> None:
+    """The method equivalent of the CSRF-header test above, which did not exist.
+
+    PUT was absent from allow_methods while two routes used it:
+    /auth/users/{id}/disabled and /employees/{id}/location. Starlette answers
+    that preflight with 400 "Disallowed method", and a browser reports it only
+    as a generic network failure - so the portal said "we couldn't reach the
+    service" about a backend that was running, reachable and correct. Both
+    routes had passing tests, because TestClient and Python's requests send no
+    preflight at all.
+
+    Driven from the app's own routes, so a route added with a new verb fails
+    here rather than in somebody's browser console.
+    """
+    from app.main import app
+
+    served = {
+        method.upper()
+        for operations in app.openapi()["paths"].values()
+        for method in operations
+    }
+    assert served, "no routes found; this test would pass vacuously"
+
+    refused = {}
+    for method in sorted(served):
+        response = client.options(
+            "/api/v1/auth/login",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": method,
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        if response.status_code != 200:
+            refused[method] = response.status_code
+
+    assert not refused, (
+        f"CORS refuses methods the API serves: {refused}. A browser reports "
+        f"this as a connection failure, not as a CORS problem."
+    )
