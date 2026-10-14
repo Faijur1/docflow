@@ -86,6 +86,7 @@ class DuplicateUserError(DocFlowError):
     message = "An account already exists for that email address."
 
 
+
 @dataclass(frozen=True, slots=True)
 class AuthenticatedUser:
     """A signed-in person."""
@@ -103,6 +104,31 @@ class AuthenticatedUser:
     # company that does not use branches.
     location_id: UUID | None = None
     location_name: str | None = None
+
+
+def company_user_public(row: dict, location_name: str | None) -> dict:
+    """The shape both the list and the mutations return.
+
+    One function rather than two copies: CompanyUserPublic forbids extras, so
+    a divergence would surface as a 500 rather than as a quietly different
+    response, but not duplicating it is better than relying on that.
+
+    Never password_hash, failed_attempts, locked_until or sessions_valid_from.
+    """
+    location_id = row.get("location_id")
+    return {
+        "id": row["id"],
+        "email": row["email"],
+        "full_name": row["full_name"],
+        "role": row["role"],
+        "location_id": location_id,
+        "location_name": location_name,
+        # A disabled account cannot sign in. Shown so an admin can see why
+        # somebody is not working rather than guessing.
+        "disabled": bool(row.get("disabled_at")),
+        "email_verified": bool(row.get("email_verified_at")),
+        "last_login_at": row.get("last_login_at"),
+    }
 
 
 class UserService:
@@ -300,21 +326,10 @@ class UserService:
             ).data
         }
         return [
-            {
-                "id": r["id"],
-                "email": r["email"],
-                "full_name": r["full_name"],
-                "role": r["role"],
-                "location_id": r.get("location_id"),
-                "location_name": names.get(str(r.get("location_id")))
-                if r.get("location_id")
-                else None,
-                # A disabled account cannot sign in. Shown so an admin can see
-                # why somebody is not working rather than guessing.
-                "disabled": bool(r.get("disabled_at")),
-                "email_verified": bool(r.get("email_verified_at")),
-                "last_login_at": r.get("last_login_at"),
-            }
+            company_user_public(
+                r,
+                names.get(str(r.get("location_id"))) if r.get("location_id") else None,
+            )
             for r in rows
         ]
 

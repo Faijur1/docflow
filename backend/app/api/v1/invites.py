@@ -20,6 +20,7 @@ while pending; this is a deliberate change from it.
 from __future__ import annotations
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request, status
 
@@ -218,4 +219,50 @@ def confirm_invite(
     )
     return InviteAcceptedResponse(
         email=user["email"], full_name=user["full_name"], role=user["role"]
+    )
+
+
+@router.post(
+    "/invites/{invite_id}/revoke",
+    response_model=InviteSummary,
+    summary="Withdraw an outstanding invitation",
+    dependencies=[Depends(require_verified_company)],
+)
+def revoke_invite(
+    invite_id: UUID,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("users:manage"))],
+    service: InviteDep,
+) -> InviteSummary:
+    """Same gate as sending one.
+
+    WHY {invite_id} HERE AND {token} ELSEWHERE
+    ------------------------------------------
+    The accept routes are addressed by the emailed token, because the person
+    holding it has no account and nothing else to identify themselves with.
+    This one is addressed by the row's id: an admin should not need the
+    invitee's credential in order to cancel it, and putting a live token in a
+    URL an admin clicks would spread it further than the email it came in.
+
+    An accepted invitation is refused rather than silently invalidated - the
+    account exists, and reporting success would describe access that is still
+    there as removed.
+    """
+    revoked = service.revoke_invite(
+        invite_id=invite_id,
+        company_id=context.company_id,
+        actor_type=context.actor_type,
+        actor_id=context.actor_id,
+        request_id=_request_id(request),
+    )
+    return InviteSummary(
+        id=revoked["id"],
+        email=revoked["email"],
+        full_name=revoked["full_name"],
+        role=revoked["role"],
+        location_id=revoked.get("location_id"),
+        location_name=None,
+        status="cancelled",
+        expires_at=revoked["expires_at"],
+        created_at=revoked["created_at"],
     )

@@ -310,3 +310,123 @@ def test_a_person_with_no_branch_reports_none(client) -> None:
     user = response.json()["user"]
     assert user["location_id"] is None
     assert user["location_name"] is None
+
+
+# -----------------------------------------------------------------------------
+# Managing colleagues through the routes
+# -----------------------------------------------------------------------------
+# The service tests cover the rules. These cover what only the route decides:
+# the scope gate, and whether "leave the branch alone" survives the trip from
+# JSON to the service.
+
+
+def test_a_member_cannot_change_anyone(client) -> None:
+    response = client(_ctx(role="member", user=MEMBER)).patch(
+        f"{USERS}/{ACTIVE}", json={"role": "admin"}
+    )
+
+    assert response.status_code == 403, response.text
+
+
+def test_a_member_cannot_disable_anyone(client) -> None:
+    response = client(_ctx(role="member", user=MEMBER)).put(
+        f"{USERS}/{ACTIVE}/disabled", json={"disabled": True}
+    )
+
+    assert response.status_code == 403, response.text
+
+
+def test_a_member_cannot_revoke_an_invitation(client, stub) -> None:
+    invite_id = stub.store["company_user_invites"][0]["id"]
+
+    response = client(_ctx(role="member", user=MEMBER)).post(
+        f"{INVITES}/{invite_id}/revoke", json={}
+    )
+
+    assert response.status_code == 403, response.text
+
+
+def test_an_admin_changes_a_role_through_the_route(client) -> None:
+    response = client(_ctx()).patch(f"{USERS}/{ACTIVE}", json={"role": "admin"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["role"] == "admin"
+
+
+def test_omitting_the_branch_does_not_clear_it(client, stub) -> None:
+    """The route decides this, via model_fields_set.
+
+    Both "leave it alone" and "set it to nothing" arrive as location_id=None
+    once parsed, so if the route passed change_location unconditionally, every
+    role edit would unroute somebody - and they would then see an empty queue
+    with no explanation.
+    """
+    response = client(_ctx()).patch(f"{USERS}/{ACTIVE}", json={"role": "admin"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["location_id"] == MUMBAI
+    row = next(u for u in stub.store["company_users"] if u["id"] == str(ACTIVE))
+    assert row["location_id"] == MUMBAI
+
+
+def test_sending_a_null_branch_clears_it(client, stub) -> None:
+    """The other half of the same distinction, which is why the field being
+    present has to mean something different from its value."""
+    response = client(_ctx()).patch(
+        f"{USERS}/{ACTIVE}", json={"location_id": None}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["location_id"] is None
+
+
+def test_disabled_is_required_rather_than_defaulted(client) -> None:
+    """The two sides are "keeps working" and "stops now", so a request that
+    omitted it would be picking one."""
+    response = client(_ctx()).put(f"{USERS}/{ACTIVE}/disabled", json={})
+
+    assert response.status_code == 422, response.text
+
+
+def test_an_unknown_field_is_refused(client) -> None:
+    response = client(_ctx()).patch(
+        f"{USERS}/{ACTIVE}", json={"role": "admin", "company_id": "x"}
+    )
+
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize("status", ["pending_verification", "suspended"])
+def test_an_unverified_company_cannot_manage_its_team(client, status: str) -> None:
+    response = client(_ctx(status=status)).patch(
+        f"{USERS}/{ACTIVE}", json={"role": "admin"}
+    )
+
+    assert response.status_code == 403, response.text
+
+
+def test_an_admin_cannot_demote_themselves_through_the_route(client) -> None:
+    """The route has to tell the service WHO is acting.
+
+    The service refuses self-demotion, but only if acting_user_id arrives.
+    Passing None there disabled the guard and no test noticed - a guard that
+    exists in the service and is defeated by the route is the C-1 shape, so
+    the wiring is tested here rather than assumed.
+    """
+    response = client(_ctx(role="admin", user=ACTIVE)).patch(
+        f"{USERS}/{ACTIVE}", json={"role": "member"}
+    )
+
+    assert response.status_code == 409, response.text
+    assert "your own role" in response.json()["error"]["message"]
+
+
+def test_an_admin_cannot_disable_themselves_through_the_route(client) -> None:
+    """Same wiring, the other guard. Succeeding would end the session making
+    the request."""
+    response = client(_ctx(role="admin", user=ACTIVE)).put(
+        f"{USERS}/{ACTIVE}/disabled", json={"disabled": True}
+    )
+
+    assert response.status_code == 409, response.text
+    assert "your own account" in response.json()["error"]["message"]

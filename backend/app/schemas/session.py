@@ -7,7 +7,7 @@ cookie, so nothing here can leak it into a response body a script could read.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
@@ -96,3 +96,39 @@ class CompanyUserListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     users: list[CompanyUserPublic] = Field(default_factory=list)
+
+
+class CompanyUserUpdateRequest(BaseModel):
+    """Change a colleague's role, their branch, or both.
+
+    BOTH FIELDS ARE OPTIONAL, AND location_id IS AMBIGUOUS ON ITS OWN
+    -----------------------------------------------------------------
+    "leave the branch alone" and "set the branch to nothing" both arrive here
+    as location_id=None. The route distinguishes them with
+    model_fields_set, because conflating them would silently unroute somebody
+    every time an admin edited only their role - and an unrouted member sees
+    an empty queue with no explanation.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Never "owner": there is one, and handing it over is a different
+    # operation with different consequences.
+    role: Literal["admin", "member"] | None = None
+    location_id: UUID | None = None
+
+
+class CompanyUserDisabledRequest(BaseModel):
+    """Stop or restore someone's access.
+
+    disabled is required rather than defaulted: a request that omitted it
+    would otherwise pick a side, and the two sides are "this person keeps
+    working" and "this person stops now".
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    disabled: bool
+    # Free text about a person, so it is stored but never put in the audit
+    # metadata - only whether one was given.
+    reason: Annotated[str | None, Field(default=None, max_length=200)] = None

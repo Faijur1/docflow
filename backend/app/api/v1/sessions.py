@@ -17,6 +17,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request, Response, status
 
 from app.api.deps import (
+    get_db_client,
     require_verified_company,
     RequireScope,
     CurrentCompany,
@@ -26,6 +27,8 @@ from app.api.deps import (
 from app.core.rate_limit import RateLimit
 from app.core.sessions import cookie_name, cookie_settings, issue_session
 from app.schemas.session import (
+    CompanyUserDisabledRequest,
+    CompanyUserUpdateRequest,
     CompanyUserListResponse,
     CompanyUserPublic,
     LoginRequest,
@@ -33,6 +36,7 @@ from app.schemas.session import (
     SessionUser,
 )
 from app.services.audit_service import AuditService
+from app.services.team_service import TeamService
 from app.services.user_service import UserService
 
 logger = logging.getLogger(__name__)
@@ -44,6 +48,17 @@ router = APIRouter()
 # the lockout guards one account, this guards the endpoint against spraying many
 # accounts with one common password.
 limit_login = RateLimit(limit=10, window_seconds=300, bucket="login")
+
+
+def get_team_service(
+    db: Annotated[object, Depends(get_db_client)],
+    audit: Annotated[AuditService, Depends(get_audit_service)],
+) -> TeamService:
+    return TeamService(db, audit)
+
+
+def _request_id(request: Request) -> str | None:
+    return getattr(request.state, "request_id", None)
 
 
 @router.post(
@@ -204,4 +219,79 @@ def list_company_users(
             CompanyUserPublic(**row)
             for row in user_service.list_company_users(context.company_id)
         ]
+    )
+
+
+@router.patch(
+    "/users/{user_id}",
+    response_model=CompanyUserPublic,
+    summary="Change a colleague's role or branch",
+    dependencies=[Depends(require_verified_company)],
+)
+def update_company_user(
+    user_id: UUID,
+    payload: CompanyUserUpdateRequest,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("users:manage"))],
+    team: Annotated[TeamService, Depends(get_team_service)],
+) -> CompanyUserPublic:
+    """Owner/admin only, and never for the owner's own role.
+
+    A branch change decides which employees' documents this person can see,
+    so it is audited with the branch ids on both sides. The branch must be
+    this company's own and still open - another company's would scope them to
+    rows they can never see, and the mismatch would surface only as an empty
+    queue.
+    """
+    return CompanyUserPublic(
+        **team.update_company_user(
+            user_id=user_id,
+            company_id=context.company_id,
+            actor_type=context.actor_type,
+            actor_id=context.actor_id,
+            # Who is doing it, so the service can refuse self-demotion. None
+            # for an API key, which cannot be the person it would lock out.
+            acting_user_id=context.user_id,
+            role=payload.role,
+            location_id=payload.location_id,
+            # "Set it to nothing" versus "leave it alone": the two are
+            # indistinguishable from the value, so presence is what decides.
+            change_location="location_id" in payload.model_fields_set,
+            request_id=_request_id(request),
+        )
+    )
+
+
+@router.put(
+    "/users/{user_id}/disabled",
+    response_model=CompanyUserPublic,
+    summary="Stop or restore a colleague's access",
+    dependencies=[Depends(require_verified_company)],
+)
+def set_company_user_disabled(
+    user_id: UUID,
+    payload: CompanyUserDisabledRequest,
+    request: Request,
+    context: Annotated[CurrentCompany, Depends(RequireScope("users:manage"))],
+    team: Annotated[TeamService, Depends(get_team_service)],
+) -> CompanyUserPublic:
+    """Takes effect on the next request, not the next sign-in.
+
+    The user row is re-read on every request and a disabled account resolves
+    to nothing, so an open session stops working immediately.
+
+    The owner cannot be disabled and nobody can disable themselves: either
+    would lock a company out of its own account from inside the page doing it.
+    """
+    return CompanyUserPublic(
+        **team.set_company_user_disabled(
+            user_id=user_id,
+            company_id=context.company_id,
+            disabled=payload.disabled,
+            actor_type=context.actor_type,
+            actor_id=context.actor_id,
+            acting_user_id=context.user_id,
+            reason=payload.reason,
+            request_id=_request_id(request),
+        )
     )

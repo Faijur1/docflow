@@ -85,6 +85,23 @@ class OtpAttemptsExhaustedError(DocFlowError):
 # An invitation cannot make an owner. There is one, it is the person who
 # registered the company, and transferring it is a different operation with
 # different consequences.
+class InviteAlreadyAcceptedError(DocFlowError):
+    """They already have an account; withdrawing the invitation changes
+    nothing, and an interface that reported success would be lying about
+    access that still exists."""
+
+    status_code = 409
+    message = (
+        "That invitation has already been accepted, so it cannot be "
+        "withdrawn. Disable the account instead."
+    )
+
+
+class InviteNotOutstandingError(DocFlowError):
+    status_code = 409
+    message = "That invitation is no longer outstanding."
+
+
 INVITABLE_ROLES = frozenset({"admin", "member"})
 
 
@@ -99,6 +116,72 @@ class InviteService:
     # =========================================================================
     # Creating
     # =========================================================================
+
+    def revoke_invite(
+        self,
+        *,
+        invite_id: UUID,
+        company_id: UUID,
+        actor_type: str,
+        actor_id: UUID | None,
+        request_id: str | None = None,
+    ) -> dict:
+        """Withdraw an outstanding invitation.
+
+        WHY THIS IS NOT A DELETE
+        -----------------------
+        The row is invalidated, not removed. An invitation that was sent and
+        then withdrawn is a thing that happened to somebody's address, and the
+        company's own record of who it offered access to should keep saying so.
+
+        WHY AN ACCEPTED INVITATION CANNOT BE REVOKED
+        -------------------------------------------
+        The account already exists. Invalidating the invitation would change
+        nothing about that access while reading, in the interface, as though it
+        had - so it is refused and the message says to disable the account
+        instead.
+        """
+        invite = self._get_own_invite(invite_id, company_id)
+
+        if invite.get("consumed_at"):
+            raise InviteAlreadyAcceptedError()
+        if invite.get("invalidated_at"):
+            raise InviteNotOutstandingError()
+
+        self._invalidate(str(invite_id), "revoked_by_admin")
+
+        self._audit.record(
+            actor_type=actor_type,
+            actor_id=actor_id,
+            action="invite.revoked",
+            entity_type="company_user_invite",
+            entity_id=str(invite_id),
+            company_id=company_id,
+            request_id=request_id,
+            # Role, never the address - the same rule invite.created follows.
+            metadata={"role": invite.get("role")},
+        )
+
+        logger.info("Invitation %s revoked at company %s", invite_id, company_id)
+        return {**invite, "invalidated_at": datetime.now(timezone.utc).isoformat()}
+
+    def _get_own_invite(self, invite_id: UUID, company_id: UUID) -> dict:
+        rows = (
+            self._db.table("company_user_invites")
+            .select(
+                "id,email,full_name,role,location_id,expires_at,created_at,"
+                "password_set_at,consumed_at,invalidated_at,invalidation_reason"
+            )
+            .eq("id", str(invite_id))
+            # Scoped on the read, so another company's invitation is not found
+            # rather than refused: a 403 would confirm it exists.
+            .eq("company_id", str(company_id))
+            .limit(1)
+            .execute()
+        ).data
+        if not rows:
+            raise InviteNotFoundError()
+        return rows[0]
 
     def list_invites(self, company_id: UUID) -> list[dict]:
         """Invitations this company has issued, newest first.
