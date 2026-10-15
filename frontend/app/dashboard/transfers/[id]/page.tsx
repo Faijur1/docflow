@@ -243,20 +243,30 @@ export default function TransferDetailPage() {
         <Actions
           transfer={transfer}
           role={role}
-          onDone={async (message, minted) => {
-            setNotice(message);
-            if (minted) setGrant(minted);
-            await refresh();
-          }}
+          // Same four-part contract as the assignment card, for the same
+          // reason: announcing before the re-read left a success message
+          // above a card that still showed the previous state.
+          onStart={() => setNotice(null)}
+          // A started transfer mints a delivery grant that is shown ONCE and
+          // cannot be minted again. It is stashed the moment it arrives,
+          // before anything else can fail - losing it would cost the reader
+          // something unrecoverable, which a stale message does not.
+          onGrant={(minted) => setGrant(minted)}
+          refresh={refresh}
+          onDone={(message) => setNotice(message)}
         />
 
         <AssignmentCard
           transfer={transfer}
           session={session}
-          onDone={async (message) => {
-            setNotice(message);
-            await refresh();
-          }}
+          // Three callbacks rather than one, because the order matters:
+          // clear any previous message when something starts, re-read the
+          // transfer, and only then say what happened. Announcing first left
+          // a success banner above a card that still showed the old state
+          // when the re-read failed.
+          onStart={() => setNotice(null)}
+          refresh={refresh}
+          onDone={(message) => setNotice(message)}
         />
 
         <Card>
@@ -338,11 +348,20 @@ export default function TransferDetailPage() {
 function Actions({
   transfer,
   role,
+  onStart,
+  onGrant,
+  refresh,
   onDone,
 }: {
   transfer: Transfer;
   role: Role;
-  onDone: (message: string, grant?: TransferStart) => Promise<void>;
+  /** Called as an action begins, so a previous message cannot linger. */
+  onStart: () => void;
+  /** Hand over a one-time result the instant it exists. */
+  onGrant: (grant: TransferStart) => void;
+  /** Re-read the transfer. Must resolve before anything is announced. */
+  refresh: () => Promise<void>;
+  onDone: (message: string) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -354,21 +373,45 @@ function Actions({
   ) => {
     setBusy(key);
     setError(null);
+    // Whatever the last action said is no longer the current state of
+    // affairs, whichever way this one goes.
+    onStart();
+
+    let result: unknown;
     try {
-      const result = await action();
-      await onDone(
-        message,
-        key === "start" ? (result as TransferStart) : undefined,
-      );
+      result = await action();
     } catch (caught) {
       setError(
         caught instanceof PortalError
           ? caught.message
           : "That action did not go through.",
       );
-    } finally {
       setBusy(null);
+      return;
     }
+
+    // Before anything else can fail. The grant is shown once and cannot be
+    // minted again, so it must not be lost to a failed re-read.
+    if (key === "start" && result) onGrant(result as TransferStart);
+
+    // THE ACTION HAS ALREADY WORKED BY HERE, so a failure now is not a
+    // failure of the action - the server did it, and what is wrong is that
+    // this page cannot show the result. Reporting it as a failed action
+    // would invite the reader to do it again.
+    try {
+      await refresh();
+    } catch {
+      setError(
+        `${message} The page could not be refreshed, so what you see below ` +
+          "may be out of date - reload to be sure.",
+      );
+      setBusy(null);
+      return;
+    }
+
+    // Announced only now that the page below it agrees.
+    onDone(message);
+    setBusy(null);
   };
 
   const { status } = transfer;
@@ -1285,11 +1328,17 @@ const MANAGING_ROLES = new Set(["owner", "admin"]);
 function AssignmentCard({
   transfer,
   session,
+  onStart,
+  refresh,
   onDone,
 }: {
   transfer: Transfer;
   session: Session | null;
-  onDone: (message: string) => Promise<void>;
+  /** Called as an action begins, so a previous message cannot linger. */
+  onStart: () => void;
+  /** Re-read the transfer. Must resolve before anything is announced. */
+  refresh: () => Promise<void>;
+  onDone: (message: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -1314,21 +1363,50 @@ function AssignmentCard({
     if (busy) return;
     setBusy(true);
     setFailure(null);
+    // Whatever the last action said is no longer the current state of
+    // affairs, whichever way this one goes.
+    onStart();
+
     try {
       await what();
-      setReason("");
-      setReassigning(false);
-      setTarget("");
-      await onDone(message);
     } catch (caught) {
       setFailure(
         caught instanceof PortalError
           ? caught.message
           : "That could not be done.",
       );
-    } finally {
       setBusy(false);
+      return;
     }
+
+    setReason("");
+    setReassigning(false);
+    setTarget("");
+
+    // THE ACTION HAS ALREADY WORKED BY HERE.
+    //
+    // So a failure now is not a failure of the action, and must not be
+    // reported as one: the request went through and the server did it. What
+    // is wrong is that this page cannot show the result, which is a
+    // different sentence and a different thing for the reader to do.
+    //
+    // This is the state that was reported: a success banner, an "unclaimed"
+    // card and a connection error, all at once, after a claim that had in
+    // fact succeeded.
+    try {
+      await refresh();
+    } catch {
+      setFailure(
+        `${message} The page could not be refreshed, so what you see below ` +
+          "may be out of date - reload to be sure.",
+      );
+      setBusy(false);
+      return;
+    }
+
+    // Announced only now that the card below it agrees.
+    onDone(message);
+    setBusy(false);
   }
 
   async function openReassign(): Promise<void> {
