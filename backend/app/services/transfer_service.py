@@ -58,6 +58,21 @@ from app.services.connectors import ConnectorError, HRSystemConnector, ReleaseIn
 logger = logging.getLogger(__name__)
 
 
+class AssignedFilterNeedsAPersonError(DocFlowError):
+    """"Mine" was asked for by something that is not a person.
+
+    An API key has nobody behind it, so there is no "mine" to return. Refused
+    rather than answered with an empty list, because an empty list would read
+    as "you hold nothing" when the truth is that the question does not apply.
+    """
+
+    status_code = 409
+    message = (
+        "Filtering by who is handling a request only applies to a signed-in "
+        "person, not to an API key."
+    )
+
+
 class TransferStateError(DocFlowError):
     status_code = 409
     message = "This transfer is not in a state that allows that action."
@@ -384,6 +399,8 @@ class TransferService:
         limit: int = 50,
         offset: int = 0,
         location_id: UUID | None = None,
+        assigned: str | None = None,
+        acting_user_id: UUID | None = None,
     ) -> tuple[list[dict], int]:
         """List transfers this company is a party to, in either direction.
 
@@ -397,6 +414,21 @@ class TransferService:
         it says nothing about which of the receiving company's branches should
         handle their own request. Callers divide that work with the claim
         queue instead.
+
+        assigned narrows by who holds the transfer - "mine" or "unclaimed".
+        Filtered in the query, like everything else here: filtering a page
+        after fetching it would narrow what the reader sees while leaving
+        `total` describing the unfiltered set, so the pager would offer pages
+        that do not exist.
+
+        PostgREST cannot express NOT EXISTS, so the ids this company holds
+        live claims on are read first and used as an IN or NOT IN set. That
+        set is one row per claimed transfer, which is bounded by how much work
+        a company has in flight rather than by its history.
+
+        Both empty cases are safe to send as they are: in.() matches nothing
+        and not.in.() excludes nothing, which is what each one should mean.
+        That was verified against the database, not assumed.
         """
         # Paginate in the QUERY, not in Python. Fetching every row and slicing
         # afterwards meant `total` was silently capped by PostgREST's maximum
@@ -404,6 +436,8 @@ class TransferService:
         query = self._db.table("transfers").select("*", count="exact")
 
         allowed: list[str] = []
+        # The ids the claim filter decided on, kept for the guard below.
+        claim_scope: list[str] = []
         if location_id is None:
             query = query.or_(
                 f"from_company_id.eq.{company_id},to_company_id.eq.{company_id}"
@@ -424,6 +458,30 @@ class TransferService:
                 # to release. Narrowing to the receiving side is the honest
                 # result; an empty IN list is not valid syntax to send.
                 query = query.eq("to_company_id", str(company_id))
+
+        if assigned == "mine":
+            if acting_user_id is None:
+                # An API key has nobody behind it, so "mine" names no one. The
+                # same reason it cannot claim.
+                raise AssignedFilterNeedsAPersonError()
+            mine = self._claimed_transfer_ids(company_id, only_user=acting_user_id)
+            claim_scope = mine
+            # An empty list is fine to send: PostgREST reads in.() as matching
+            # nothing, which is the honest answer when this person holds
+            # nothing. Checked against the real database rather than assumed -
+            # an earlier version of this used a sentinel uuid to work around a
+            # syntax error that does not exist.
+            query = query.in_("id", mine)
+        elif assigned == "unclaimed":
+            claimed = self._claimed_transfer_ids(company_id)
+            claim_scope = claimed
+            if claimed:
+                # The generic filter form rather than .not_.in_, because the
+                # operator is then written where a reader can see it.
+                query = query.filter("id", "not.in", f"({','.join(claimed)})")
+            # With nothing claimed, every transfer is unclaimed. not.in.() is
+            # accepted and excludes nothing, so this guard only skips a
+            # predicate that would do no work.
 
         if status:
             query = query.eq("status", status)
@@ -447,6 +505,24 @@ class TransferService:
             # The same defence for the branch rule. A query builder that
             # mishandled the nested and() would widen this silently, and the
             # rows it leaked would look entirely ordinary.
+            # The same defence for the claim rule. A widened filter here
+            # would show one person another's work, or show claimed requests
+            # in a queue meant to hold only free ones.
+            if assigned == "mine" and row["id"] not in claim_scope:
+                logger.error(
+                    "Assignment filter failure in list_transfers: %s not held "
+                    "by user %s",
+                    row["id"],
+                    acting_user_id,
+                )
+                raise NotFoundError()
+            if assigned == "unclaimed" and row["id"] in claim_scope:
+                logger.error(
+                    "Assignment filter failure in list_transfers: %s is "
+                    "claimed but appeared in the unclaimed queue",
+                    row["id"],
+                )
+                raise NotFoundError()
             if (
                 location_id is not None
                 and row["from_company_id"] == str(company_id)
@@ -1454,6 +1530,28 @@ class TransferService:
             .eq("id", str(transfer_id))
             .execute()
         )
+
+    def _claimed_transfer_ids(
+        self, company_id: UUID, *, only_user: UUID | None = None
+    ) -> list[str]:
+        """Transfers this company holds a LIVE claim on.
+
+        Scoped by company_id: another company's claims say nothing about which
+        of this company's transfers are free, and a claim is never disclosed
+        across the boundary anyway.
+
+        Released rows are excluded - they are history, and a transfer whose
+        claim was handed back is unclaimed again.
+        """
+        query = (
+            self._db.table("transfer_assignments")
+            .select("transfer_id")
+            .eq("company_id", str(company_id))
+            .is_("released_at", "null")
+        )
+        if only_user is not None:
+            query = query.eq("claimed_by", str(only_user))
+        return [str(r["transfer_id"]) for r in query.execute().data]
 
     def _employee_refs_at_location(
         self, company_id: UUID, location_id: UUID

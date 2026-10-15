@@ -7,7 +7,7 @@ credential, and the service checks it against the transfer's two parties.
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import (
@@ -221,6 +221,10 @@ def list_transfers(
     service: TransferDep,
     assignments: AssignmentDep,
     status_filter: Annotated[str | None, Query(alias="status", max_length=32)] = None,
+    # Literal, so a value the service does not understand is refused with a
+    # 422 naming the field rather than silently ignored - an ignored filter
+    # shows a wider list than the reader asked for.
+    assigned: Annotated[Literal["mine", "unclaimed"] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> TransferListResponse:
@@ -228,6 +232,10 @@ def list_transfers(
     rows, total = service.list_transfers(
         company_id=context.company_id,
         status=status_filter,
+        assigned=assigned,
+        # Who "mine" means. None for an API key, which the service refuses
+        # rather than answering with an empty list.
+        acting_user_id=context.user_id,
         limit=limit,
         offset=offset,
         # Only for a branch-assigned member. An API key, an owner and an admin

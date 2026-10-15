@@ -141,6 +141,7 @@ class _Query:
         self._table = table
         self._filters: list[tuple[str, object]] = []
         self._in: list[tuple[str, set]] = []
+        self._not_in: list[tuple[str, set]] = []
         self._ranges: list[tuple[str, str, str]] = []
         self._order: tuple[str, bool] | None = None
         self._or: list[tuple[str, str]] = []
@@ -182,6 +183,22 @@ class _Query:
 
     def is_(self, column: str, value):
         self._filters.append((column, None if value == "null" else value))
+        return self
+
+    def filter(self, column: str, operator: str, criteria: str):
+        """PostgREST's generic filter, for the operators with no method.
+
+        Only "in" and "not.in" are understood, which is what the claim queue
+        uses: PostgREST cannot express NOT EXISTS, so "unclaimed" is written
+        as a NOT IN over the ids this company holds claims on.
+        """
+        members = {v for v in criteria.strip("()").split(",") if v}
+        if operator == "not.in":
+            self._not_in.append((column, members))
+        elif operator == "in":
+            self._in.append((column, members))
+        else:
+            raise AssertionError(f"stub cannot parse filter operator {operator!r}")
         return self
 
     def in_(self, column: str, values):
@@ -274,6 +291,8 @@ class _Query:
         if not all(row.get(c) == v for c, v in self._filters):
             return False
         if not all(str(row.get(c)) in v for c, v in self._in):
+            return False
+        if any(str(row.get(c)) in v for c, v in self._not_in):
             return False
         if self._or or self._or_groups:
             if not (

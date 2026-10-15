@@ -58,6 +58,9 @@ function transfer(overrides: Partial<Transfer> = {}): Transfer {
     failure_detail: null,
     fulfilment: "upload",
     documents: [],
+    // The API always sends this, null when nobody at this company holds the
+    // transfer - so the fixture says so rather than leaving it undefined.
+    assignment: null,
     ...overrides,
   };
 }

@@ -41,6 +41,7 @@ import {
   Notice,
   Page,
   PageTitle,
+  Prose,
   SectionTitle,
   Skeleton,
 } from "@/components/ui";
@@ -58,15 +59,20 @@ import { canCollect, canUpload } from "@/lib/documents";
 import {
   PortalError,
   cancelTransfer,
+  claimTransfer,
   completeTransfer,
   currentSession,
   failTransfer,
   fileReceipts,
   getTransfer,
+  listColleagues,
+  reassignTransfer,
+  releaseTransfer,
   requestConsent,
   collectDocument,
   startTransfer,
   uploadDocument,
+  type Colleague,
   type DocumentType,
   type Session,
   type Transfer,
@@ -240,6 +246,15 @@ export default function TransferDetailPage() {
           onDone={async (message, minted) => {
             setNotice(message);
             if (minted) setGrant(minted);
+            await refresh();
+          }}
+        />
+
+        <AssignmentCard
+          transfer={transfer}
+          session={session}
+          onDone={async (message) => {
+            setNotice(message);
             await refresh();
           }}
         />
@@ -1248,6 +1263,271 @@ function HistoryCard({ transfer }: { transfer: Transfer }) {
         trail, including who acted and from where, is available through the audit
         API.
       </p>
+    </Card>
+  );
+}
+
+
+// -----------------------------------------------------------------------------
+// Who at this company is handling it
+// -----------------------------------------------------------------------------
+// A claim is one company's internal work assignment, not a stage of the
+// transfer - nothing here changes its status, and the counterparty is never
+// shown any of it. The API resolves the assignment only for the company
+// asking, so this card can render whatever it is given.
+//
+// Claiming does not ask for confirmation: it is undone by releasing, and
+// asking about everything is what makes the confirmations elsewhere worth
+// anything.
+
+const MANAGING_ROLES = new Set(["owner", "admin"]);
+
+function AssignmentCard({
+  transfer,
+  session,
+  onDone,
+}: {
+  transfer: Transfer;
+  session: Session | null;
+  onDone: (message: string) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [reason, setReason] = useState("");
+  const [reassigning, setReassigning] = useState(false);
+  const [colleagues, setColleagues] = useState<Colleague[] | null>(null);
+  const [target, setTarget] = useState("");
+
+  const assignment = transfer.assignment;
+  const me = session?.user?.id ?? null;
+  const role = session?.user?.role ?? "";
+  const isMine = Boolean(assignment && me && assignment.claimed_by === me);
+  const mayManage = MANAGING_ROLES.has(role);
+  // An API key has no person behind it, so it cannot claim - the API refuses.
+  // Without a user id there is nobody to name, so no controls are offered.
+  const isPerson = Boolean(me);
+
+  async function act(
+    what: () => Promise<unknown>,
+    message: string,
+  ): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setFailure(null);
+    try {
+      await what();
+      setReason("");
+      setReassigning(false);
+      setTarget("");
+      await onDone(message);
+    } catch (caught) {
+      setFailure(
+        caught instanceof PortalError
+          ? caught.message
+          : "That could not be done.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openReassign(): Promise<void> {
+    setReassigning(true);
+    setFailure(null);
+    if (colleagues !== null) return;
+    try {
+      // Needs users:manage, which is why only an owner or admin is offered
+      // this at all.
+      const list = await listColleagues();
+      setColleagues(
+        list.users.filter(
+          (person) => !person.disabled && person.id !== assignment?.claimed_by,
+        ),
+      );
+    } catch (caught) {
+      setFailure(
+        caught instanceof PortalError
+          ? caught.message
+          : "Your colleagues could not be listed.",
+      );
+    }
+  }
+
+  return (
+    <Card>
+      <div className="space-y-4">
+        <SectionTitle>Who is handling this</SectionTitle>
+
+        {!assignment && (
+          <Prose>
+            Nobody at your company has picked this up yet. Claiming it tells
+            your colleagues you are dealing with it &mdash; it changes nothing
+            for {transfer.from_company_name ?? "the other company"}.
+          </Prose>
+        )}
+
+        {assignment && (
+          <Prose>
+            {isMine
+              ? "You are handling this."
+              : `${assignment.claimed_by_name ?? "A colleague"} is handling this.`}{" "}
+            Claimed {formatDate(assignment.claimed_at)}.
+          </Prose>
+        )}
+
+        {/* A reason is worth recording when taking work off somebody else. */}
+        {assignment && !isMine && mayManage && (
+          <div className="space-y-1.5">
+            <label
+              htmlFor="assignment-reason"
+              className="block text-[15px] font-medium"
+            >
+              Why <span className="font-normal text-muted">(optional)</span>
+            </label>
+            <input
+              id="assignment-reason"
+              aria-describedby="assignment-reason-hint"
+              type="text"
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+              maxLength={200}
+              placeholder="On leave until the 20th"
+              className="min-h-[44px] w-full rounded-md border border-line px-3 py-2 text-[15px]"
+            />
+            <span
+              id="assignment-reason-hint"
+              className="block text-[13px] text-muted"
+            >
+              Recorded against the change, so it is clear later why this moved.
+            </span>
+          </div>
+        )}
+
+        {reassigning && (
+          <div className="space-y-1.5">
+            <label
+              htmlFor="assignment-target"
+              className="block text-[15px] font-medium"
+            >
+              Hand it to
+            </label>
+            <select
+              id="assignment-target"
+              value={target}
+              onChange={(event) => setTarget(event.target.value)}
+              className="min-h-[44px] w-full rounded-md border border-line bg-surface px-3 py-2 text-[15px]"
+            >
+              <option value="">Choose a colleague</option>
+              {(colleagues ?? []).map((person) => (
+                <option key={person.id} value={person.id}>
+                  {person.full_name}
+                  {person.location_name ? ` \u2014 ${person.location_name}` : ""}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {failure && (
+          <Notice tone="error" live>
+            {failure}
+          </Notice>
+        )}
+
+        <div className="flex flex-wrap gap-2">
+          {!assignment && isPerson && (
+            <Button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void act(
+                  () => claimTransfer(transfer.id),
+                  "You are now handling this request.",
+                )
+              }
+            >
+              {busy ? "Claiming\u2026" : "Claim this"}
+            </Button>
+          )}
+
+          {assignment && isMine && (
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={busy}
+              onClick={() =>
+                void act(
+                  () => releaseTransfer(transfer.id),
+                  "Returned to the queue.",
+                )
+              }
+            >
+              {busy ? "Releasing\u2026" : "Hand back to the queue"}
+            </Button>
+          )}
+
+          {assignment && !isMine && mayManage && (
+            <>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={busy}
+                onClick={() =>
+                  void act(
+                    () => releaseTransfer(transfer.id, reason),
+                    "Returned to the queue.",
+                  )
+                }
+              >
+                {busy ? "Releasing\u2026" : "Return to the queue"}
+              </Button>
+
+              {!reassigning ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() => void openReassign()}
+                >
+                  Hand to someone else
+                </Button>
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    disabled={busy || !target}
+                    onClick={() =>
+                      void act(
+                        () => reassignTransfer(transfer.id, target, reason),
+                        "Handed to your colleague.",
+                      )
+                    }
+                  >
+                    {busy ? "Handing over\u2026" : "Confirm"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={busy}
+                    onClick={() => {
+                      setReassigning(false);
+                      setTarget("");
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        {assignment && !isMine && !mayManage && (
+          <Prose>
+            Only an owner or an admin can move this to somebody else.
+          </Prose>
+        )}
+      </div>
     </Card>
   );
 }

@@ -371,6 +371,16 @@ export interface TransferDocument {
   in_custody: boolean;
 }
 
+export interface Assignment {
+  id: string;
+  transfer_id: string;
+  claimed_by: string;
+  /** Resolved within the holding company only, which is who may read this. */
+  claimed_by_name: string | null;
+  claimed_at: string;
+  released_at: string | null;
+}
+
 export interface Transfer {
   id: string;
   from_company_id: string;
@@ -399,6 +409,14 @@ export interface Transfer {
   fulfilment: "webhook" | "upload" | null;
 
   documents: TransferDocument[];
+  /**
+   * THIS company's claim on the transfer, or null if nobody here holds it.
+   *
+   * Never the counterparty's. Who handles a request is internal staffing, and
+   * the API resolves this only for the company asking - so a page can show it
+   * without deciding anything about who may see it.
+   */
+  assignment: Assignment | null;
 }
 
 export interface TransferPage {
@@ -461,13 +479,21 @@ export function lookupCompanies(query: {
   );
 }
 
+/** Which claims to include. Omitted means every transfer, claimed or not. */
+export type AssignedFilter = "mine" | "unclaimed";
+
 export function listTransfers(options: {
   status?: string;
+  assigned?: AssignedFilter;
   limit?: number;
   offset?: number;
 } = {}): Promise<TransferPage> {
   const params = new URLSearchParams();
   if (options.status) params.set("status", options.status);
+  // Sent only when filtering. The parameter has three meanings and one of
+  // them is "no filter", which is the absence of the parameter rather than a
+  // value - the same distinction the branch field makes.
+  if (options.assigned) params.set("assigned", options.assigned);
   params.set("limit", String(options.limit ?? 50));
   params.set("offset", String(options.offset ?? 0));
   return call<TransferPage>(`/api/v1/transfers?${params.toString()}`);
@@ -1107,5 +1133,64 @@ export function setEmployeeBranch(
   return call<RoutableEmployee>(
     `/api/v1/employees/${encodeURIComponent(employeeId)}/location`,
     { method: "PUT", body: JSON.stringify({ location_id: locationId }) },
+  );
+}
+
+// -----------------------------------------------------------------------------
+// The claim queue
+// -----------------------------------------------------------------------------
+// Claiming records which PERSON is handling a request, so an API key cannot do
+// it - the API refuses, because there would be nobody to name. Nothing here
+// touches the transfer's own status: who is doing the work is one company's
+// internal business, not a stage of the transfer.
+
+/**
+ * Take responsibility for a transfer.
+ *
+ * Two people claiming at the same moment is the normal case, and the database
+ * decides: the loser gets a refusal naming whoever holds it.
+ */
+export function claimTransfer(transferId: string): Promise<Assignment> {
+  return call<Assignment>(
+    `/api/v1/transfers/${encodeURIComponent(transferId)}/claim`,
+    { method: "POST", body: JSON.stringify({}) },
+  );
+}
+
+/**
+ * Hand a transfer back to the queue.
+ *
+ * A reason is worth sending when taking work off a colleague - "on leave
+ * until the 20th" is the difference between a record and a mystery - and is
+ * pointless when releasing your own, so it is optional.
+ */
+export function releaseTransfer(
+  transferId: string,
+  reason?: string | null,
+): Promise<Assignment> {
+  return call<Assignment>(
+    `/api/v1/transfers/${encodeURIComponent(transferId)}/release`,
+    {
+      method: "POST",
+      body: JSON.stringify(reason ? { reason } : {}),
+    },
+  );
+}
+
+/** Move a transfer to a named colleague. Owner/admin only, per the API. */
+export function reassignTransfer(
+  transferId: string,
+  toUserId: string,
+  reason?: string | null,
+): Promise<Assignment> {
+  return call<Assignment>(
+    `/api/v1/transfers/${encodeURIComponent(transferId)}/reassign`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        to_user_id: toUserId,
+        ...(reason ? { reason } : {}),
+      }),
+    },
   );
 }

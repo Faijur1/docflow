@@ -41,6 +41,7 @@ import {
 } from "@/components/transfers";
 import {
   PortalError,
+  claimTransfer,
   currentSession,
   listTransfers,
   logout,
@@ -61,6 +62,20 @@ const TABS = [
   { key: "consented", label: "Consented" },
   { key: "in_progress", label: "In progress" },
   { key: "completed", label: "Completed" },
+] as const;
+
+/**
+ * The claim queue filter.
+ *
+ * "" is not a value - it is the absence of the parameter, which is why the
+ * client only sends `assigned` when one of the other two is chosen. The
+ * server filters in the query; filtering here would only filter the page in
+ * front of you and would make `total` a lie.
+ */
+const QUEUES = [
+  { key: "", label: "Everyone's" },
+  { key: "unclaimed", label: "Unclaimed" },
+  { key: "mine", label: "Mine" },
 ] as const;
 
 const PAGE_SIZE = 25;
@@ -230,7 +245,11 @@ function TransferList({
   onUnauthenticated: () => void;
 }) {
   const [tab, setTab] = useState<string>("");
+  const [queue, setQueue] = useState<string>("");
   const [offset, setOffset] = useState(0);
+  // Needed to tell "mine" from "a colleague's" on each row. Comes from the
+  // session the list already re-reads, so no extra request.
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [page, setPage] = useState<{ rows: Transfer[]; total: number } | null>(
     null,
   );
@@ -245,7 +264,7 @@ function TransferList({
   // anything is stale. The rows and the identity they are described against
   // have to arrive together.
   const load = useCallback(
-    async (status: string, from: number) => {
+    async (status: string, assigned: string, from: number) => {
       setPage(null);
       setError(null);
       try {
@@ -253,11 +272,15 @@ function TransferList({
           currentSession(),
           listTransfers({
             status: status || undefined,
+            // Absent means no filter, which is not the same as a value - so
+            // "" is not sent.
+            assigned: (assigned || undefined) as "mine" | "unclaimed" | undefined,
             limit: PAGE_SIZE,
             offset: from,
           }),
         ]);
         onSession(who);
+        setCurrentUserId(who.user?.id ?? null);
         setPage({ rows: result.transfers, total: result.total });
       } catch (caught) {
         if (caught instanceof PortalError && caught.isUnauthenticated) {
@@ -275,14 +298,21 @@ function TransferList({
   );
 
   useEffect(() => {
-    void load(tab, offset);
-  }, [tab, offset, load]);
+    void load(tab, queue, offset);
+  }, [tab, queue, offset, load]);
 
   const selectTab = (key: string) => {
     // A filter change invalidates the page number; keeping it would land the
     // reader on an empty page of a list that is not empty.
     setOffset(0);
     setTab(key);
+  };
+
+  const selectQueue = (key: string) => {
+    // Same reasoning as the status tabs: a narrower list makes the current
+    // page number meaningless.
+    setOffset(0);
+    setQueue(key);
   };
 
   const total = page?.total ?? 0;
@@ -312,6 +342,24 @@ function TransferList({
           </Link>
         </div>
       </div>
+
+      <nav aria-label="Filter by who is handling" className="flex flex-wrap gap-2">
+        {QUEUES.map((entry) => (
+          <button
+            key={entry.key || "everyone"}
+            type="button"
+            onClick={() => selectQueue(entry.key)}
+            aria-current={queue === entry.key ? "true" : undefined}
+            className={`min-h-[44px] rounded-md border px-3 py-2 text-[15px] transition-colors ${
+              queue === entry.key
+                ? "border-accent bg-accent-soft font-medium"
+                : "border-line hover:bg-canvas"
+            }`}
+          >
+            {entry.label}
+          </button>
+        ))}
+      </nav>
 
       <nav aria-label="Filter transfers" className="flex flex-wrap gap-2">
         {TABS.map((entry) => (
@@ -354,7 +402,12 @@ function TransferList({
           <ul className="space-y-3">
             {page.rows.map((transfer) => (
               <li key={transfer.id}>
-                <TransferRow transfer={transfer} companyId={companyId} />
+                <TransferRow
+                  transfer={transfer}
+                  companyId={companyId}
+                  currentUserId={currentUserId}
+                  onDone={() => void load(tab, queue, offset)}
+                />
               </li>
             ))}
           </ul>
@@ -391,9 +444,13 @@ function TransferList({
 function TransferRow({
   transfer,
   companyId,
+  currentUserId,
+  onDone,
 }: {
   transfer: Transfer;
   companyId: string;
+  currentUserId: string | null;
+  onDone: () => void;
 }) {
   const role = roleOf(transfer, companyId);
   const other = counterparty(transfer, companyId);
@@ -406,9 +463,13 @@ function TransferRow({
     : transfer.requested_documents;
 
   return (
+    // A card, with the link covering the content and the claim control as a
+    // sibling. A button nested inside an anchor navigates when clicked, which
+    // would mean claiming a request also left the page you were triaging.
+    <div className="rounded-lg border border-line bg-surface transition-colors hover:border-accent/40">
     <Link
       href={`/dashboard/transfers/${transfer.id}`}
-      className="block rounded-lg border border-line bg-surface p-4 transition-colors hover:border-accent/40 hover:bg-canvas sm:p-5"
+      className="block p-4 hover:bg-canvas sm:p-5"
     >
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
         <div className="min-w-0">
@@ -442,6 +503,88 @@ function TransferRow({
         Requested {formatDate(transfer.requested_at)}
       </p>
     </Link>
+
+    <ClaimBar transfer={transfer} currentUserId={currentUserId} onDone={onDone} />
+    </div>
+  );
+}
+
+/**
+ * Who holds this one, and the one action worth taking from a list.
+ *
+ * Claim is here because taking the next request without opening it is what
+ * makes a queue a queue. Release and reassign are not: those belong on the
+ * page where the work happens, and a list crowded with every action is a list
+ * nobody can scan.
+ */
+function ClaimBar({
+  transfer,
+  currentUserId,
+  onDone,
+}: {
+  transfer: Transfer;
+  currentUserId: string | null;
+  onDone: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+
+  const assignment = transfer.assignment;
+  const isMine = Boolean(
+    assignment && currentUserId && assignment.claimed_by === currentUserId,
+  );
+
+  async function claim() {
+    if (busy) return;
+    setBusy(true);
+    setFailure(null);
+    try {
+      await claimTransfer(transfer.id);
+      onDone();
+    } catch (caught) {
+      setFailure(
+        caught instanceof PortalError
+          ? caught.message
+          : "That could not be claimed.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="space-y-2 border-t border-line px-4 py-3 sm:px-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[13px] text-ink-faint">
+          {!assignment
+            ? "Nobody here has picked this up"
+            : isMine
+              ? "You are handling this"
+              : `${assignment.claimed_by_name ?? "A colleague"} is handling this`}
+        </p>
+
+        {/*
+          Offered only when unclaimed and only to a person: an API key has
+          nobody behind it, so the API refuses a claim it could not name.
+        */}
+        {!assignment && currentUserId && (
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={busy}
+            onClick={() => void claim()}
+          >
+            {busy ? "Claiming\u2026" : "Claim"}
+          </Button>
+        )}
+      </div>
+
+      {failure && (
+        <Notice tone="error" live>
+          {failure}
+        </Notice>
+      )}
+    </div>
   );
 }
 
