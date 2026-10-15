@@ -1042,3 +1042,70 @@ export function setColleagueDisabled(
     },
   );
 }
+
+
+// -----------------------------------------------------------------------------
+// Routing former employees to a branch
+// -----------------------------------------------------------------------------
+// Owner/admin only, via `locations:manage` - reading included. A list of every
+// former employee and their branch IS the cross-branch view that transfer
+// routing withholds from a member.
+
+export interface RoutableEmployee {
+  id: string;
+  full_name: string;
+  /**
+   * Their work address at the former employer.
+   *
+   * Here to tell two people of the same name apart: tagging the wrong one
+   * shows their documents to a branch that should not see them. It is this
+   * company's own former employee, whose address they already hold.
+   */
+  email: string;
+  employee_code: string | null;
+  employment_end: string | null;
+  location_id: string | null;
+  location_name: string | null;
+}
+
+export interface RoutableEmployeePage {
+  employees: RoutableEmployee[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+/**
+ * Former employees of this company, as the source of transfers.
+ *
+ * `untagged` is the admin's work queue. A transfer for an untagged employee is
+ * invisible to every branch-assigned member, so without this list those
+ * requests sit unseen with nobody aware of them.
+ */
+export function listRoutableEmployees(options: {
+  untagged?: boolean;
+  limit?: number;
+  offset?: number;
+} = {}): Promise<RoutableEmployeePage> {
+  const params = new URLSearchParams();
+  if (options.untagged) params.set("untagged", "true");
+  params.set("limit", String(options.limit ?? 50));
+  params.set("offset", String(options.offset ?? 0));
+  return call<RoutableEmployeePage>(`/api/v1/employees?${params.toString()}`);
+}
+
+/**
+ * Tag an employee to a branch, or clear the tag with null.
+ *
+ * Required-but-nullable deliberately: the API distinguishes the two, and an
+ * omitted field would silently unroute somebody.
+ */
+export function setEmployeeBranch(
+  employeeId: string,
+  locationId: string | null,
+): Promise<RoutableEmployee> {
+  return call<RoutableEmployee>(
+    `/api/v1/employees/${encodeURIComponent(employeeId)}/location`,
+    { method: "PUT", body: JSON.stringify({ location_id: locationId }) },
+  );
+}

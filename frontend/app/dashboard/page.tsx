@@ -170,6 +170,12 @@ export default function DashboardPage() {
               >
                 Branches
               </Link>
+              <Link
+                href="/dashboard/employees"
+                className="text-[15px] text-muted underline hover:no-underline"
+              >
+                Employees
+              </Link>
             </div>
           )}
         </div>

@@ -262,13 +262,57 @@ def test_the_untagged_filter_is_the_admins_work_queue(client) -> None:
     assert [e["id"] for e in response.json()["employees"]] == [CHARU]
 
 
-def test_the_list_does_not_return_contact_details(client) -> None:
-    """Routing needs a name and a branch. The row also holds email and the
-    hashes, and extra="forbid" means a widened projection fails loudly."""
+def test_the_list_returns_the_address_but_not_the_hashes(client) -> None:
+    """This test used to assert the opposite, and was changed on purpose.
+
+    The address was withheld as PII minimisation. But an admin routing
+    somebody sees a name and, for one record in eight, an employee code -
+    which cannot tell two people of the same name apart, while tagging the
+    wrong one shows their documents to a branch that should not see them. It
+    is their own former employee's address and they already hold it, so
+    withholding it bought no privacy and cost correctness.
+
+    What stays out: the blind-index hashes and the phone number. Routing has
+    no use for any of them.
+
+    TWO BARRIERS, EACH SUFFICIENT ON ITS OWN
+    ----------------------------------------
+    The narrow select() means the hashes are never read, and the service
+    builds its response field by field so an unexpected column could not be
+    serialised anyway. Removing EITHER one alone fails no test - which is the
+    point of having both - and removing BOTH fails this one. That is worth
+    stating precisely, because an earlier version of this docstring claimed
+    the mapping alone was the control, and a sabotage showed it was not.
+    """
     response = client(_person(role="admin")).get(EMPLOYEES)
 
-    assert "asha@mail.example" not in response.text
+    assert response.status_code == 200, response.text
+    assert "asha@mail.example" in response.text
     assert "email_hash" not in response.text
+    assert "phone_hash" not in response.text
+    assert "h1" not in response.text
+
+
+def test_the_address_never_reaches_the_audit_trail(client, stub) -> None:
+    """Showing it to an admin is not the same as writing it down.
+
+    The audit log is read by people who need to know a branch was set, not
+    whose record it was - the entity id already identifies that for anyone
+    entitled to look it up.
+    """
+    response = client(_person(role="admin")).put(
+        f"{EMPLOYEES}/{ASHA}/location", json={"location_id": CHENNAI}
+    )
+
+    assert response.status_code == 200, response.text
+    entries = [
+        r for r in stub.store["audit_log"]
+        if str(r["action"]).startswith("employee.location")
+    ]
+    assert entries, "the tagging was not audited at all"
+    for entry in entries:
+        assert "asha@mail.example" not in str(entry)
+        assert "Asha" not in str(entry.get("metadata"))
 
 
 def test_tagging_an_employee_routes_their_transfer(client, stub) -> None:

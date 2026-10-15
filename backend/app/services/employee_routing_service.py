@@ -58,14 +58,27 @@ class EmployeeRoutingService:
         """This company's former employees, as the source company.
 
         Scoped by source_company_id in the query. An explicit projection, not
-        select("*"): the row carries email, email_hash and phone_hash, none of
-        which routing needs, and a response model would only drop them after
-        they had already been read.
+        select("*"): the row also carries email_hash, phone and phone_hash,
+        which routing has no use for, and a response model would only drop
+        them after they had already been read.
+
+        EMAIL IS INCLUDED DELIBERATELY, HAVING ONCE BEEN EXCLUDED
+        ---------------------------------------------------------
+        The first version withheld it as PII minimisation. In practice an
+        admin routing somebody has a name and - for one record in eight - an
+        employee code, which is not enough to tell two people of the same
+        name apart; and tagging the wrong one shows that person's documents to
+        a branch that should not see them. The address is the key their own HR
+        records use, it is their own former employee, and they already hold
+        it, so withholding it bought no privacy and cost correctness.
+
+        It still never reaches the audit trail: employee.location_set records
+        the branch id and nothing about the person.
         """
         query = (
             self._db.table("employees_ref")
             .select(
-                "id,full_name,employee_code,location_id,employment_end",
+                "id,full_name,email,employee_code,location_id,employment_end",
                 count="exact",
             )
             .eq("source_company_id", str(company_id))
@@ -150,7 +163,7 @@ class EmployeeRoutingService:
     def _get_own_employee(self, employee_ref_id: UUID, company_id: UUID) -> dict:
         rows = (
             self._db.table("employees_ref")
-            .select("id,full_name,employee_code,location_id,employment_end")
+            .select("id,full_name,email,employee_code,location_id,employment_end")
             .eq("id", str(employee_ref_id))
             .eq("source_company_id", str(company_id))
             .limit(1)
@@ -190,6 +203,7 @@ class EmployeeRoutingService:
         return {
             "id": row["id"],
             "full_name": row["full_name"],
+            "email": row["email"],
             "employee_code": row.get("employee_code"),
             "employment_end": row.get("employment_end"),
             "location_id": location_id,
