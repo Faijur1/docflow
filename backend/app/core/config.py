@@ -30,6 +30,19 @@ _RESERVED_SENDER_TLDS = frozenset({"test", "example", "invalid", "localhost"})
 _PLACEHOLDER_MARKERS = frozenset({"replace-me", "change-me", "changeme"})
 
 
+def _site_of(host: str) -> str:
+    """The last two labels of a hostname, as a rough "same site" key.
+
+    Not a public suffix list: this is only used to warn about a cookie that
+    cannot be delivered, where a missed case is tolerable and a false alarm
+    that refuses a valid deployment is not.
+    """
+    labels = host.strip().strip(".").lower().split(".")
+    if len(labels) < 2:
+        return host.strip().lower()
+    return ".".join(labels[-2:])
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -194,6 +207,29 @@ class Settings(BaseSettings):
     # Secure cookies require HTTPS. Off in local development only; the validator
     # below refuses to let it stay off in production.
     COOKIE_SECURE: bool = False
+    # 'strict' | 'lax' | 'none'.
+    #
+    # Strict is right whenever the browser talks to the API on the same site
+    # as the portal - which includes the portal proxying /api to the API, as
+    # the deployment notes describe. A browser will NOT attach a Strict (or
+    # Lax) cookie to a request aimed at a different site, so a portal on
+    # one domain calling an API on another needs 'none' - and 'none' is
+    # blocked outright by Safari and by Firefox's Total Cookie Protection, so
+    # it is a last resort rather than the cross-domain answer.
+    COOKIE_SAMESITE: Literal["strict", "lax", "none"] = "strict"
+    # True when the portal serves this API on its own origin - a Vercel
+    # rewrite of /api to this service, for instance.
+    #
+    # It changes what "cross-site" means. With the portal proxying, the
+    # browser only ever talks to the portal, so the session cookie is
+    # first-party and SameSite=Strict is correct even though the two services
+    # are deployed to different domains. Without it, the browser calls this
+    # API directly and a Strict cookie is never attached.
+    #
+    # There is no way to detect which arrangement is in use from inside the
+    # process, and guessing wrong either refuses a working deployment or
+    # permits a broken one - so it is declared.
+    PORTAL_PROXIES_API: bool = False
     # Set when the API and the portal are on different subdomains of one site.
     # Empty unless the portal and API sit on different subdomains of one
     # registrable domain, in which case this is the shared parent
@@ -543,6 +579,89 @@ class Settings(BaseSettings):
                     "employee emails is one of those things."
                 )
             seen[value] = name
+
+        return self
+
+    @model_validator(mode="after")
+    def _validate_cookie_delivery(self) -> "Settings":
+        """Refuse a deployment whose session cookie cannot be delivered.
+
+        THE FAILURE THIS CATCHES
+        ------------------------
+        Put the portal on one site and the API on another - a Vercel app
+        calling a Render service, say - and the browser will not attach a
+        SameSite=Strict cookie to the API request at all. Sign-in succeeds,
+        the Set-Cookie is accepted, and every request after it is anonymous.
+        What the user sees is a login that appears to work and a dashboard
+        that bounces them back to the login page, with nothing wrong in any
+        log. Nothing else here detects that, because each half is correctly
+        configured on its own.
+
+        So: if the portal's origin is on a different site from this API's
+        hostnames, say so at boot and name the two ways out.
+
+        HOW "DIFFERENT SITE" IS DECIDED
+        -------------------------------
+        By comparing the last two labels of each hostname, not a public
+        suffix list. That is wrong for a registry like 'co.uk', where
+        a.foo.co.uk and b.bar.co.uk would be read as the same site - so this
+        can MISS a cross-site deployment. It never invents one, which is the
+        direction a boot-time refusal has to err in.
+        """
+        # EVERY environment, not just production. A browser discards a
+        # SameSite=None cookie that is not also Secure, so this combination
+        # delivers nothing while looking configured - and a developer trying
+        # it on http://localhost gets a sign-in that silently does nothing.
+        if self.COOKIE_SAMESITE == "none" and not self.COOKIE_SECURE:
+            raise ValueError(
+                "COOKIE_SAMESITE='none' requires COOKIE_SECURE=true; a "
+                "browser discards a SameSite=None cookie that is not Secure, "
+                "so nothing would be delivered."
+            )
+
+        if self.ENVIRONMENT != "production":
+            return self
+
+        if self.COOKIE_SAMESITE == "none":
+            # Deliberately chosen, and the operator owns the consequence:
+            # Safari and Firefox block it as a third-party cookie.
+            return self
+
+        if self.PORTAL_PROXIES_API:
+            # The browser talks only to the portal, so the cookie is
+            # first-party however far apart the two deployments are. Declared
+            # rather than detected: this process cannot see how requests
+            # reach it.
+            return self
+
+        if not self.ALLOWED_HOSTS or not self.BACKEND_CORS_ORIGINS:
+            # Those are required in production and reported by their own
+            # validator; nothing useful can be said here without them.
+            return self
+
+        api_sites = {_site_of(host) for host in self.ALLOWED_HOSTS}
+        api_sites.discard("")
+
+        for origin in self.BACKEND_CORS_ORIGINS:
+            portal_host = (
+                origin.removeprefix("https://").removeprefix("http://")
+                .split("/")[0].split(":")[0]
+            )
+            portal_site = _site_of(portal_host)
+            if portal_site and api_sites and portal_site not in api_sites:
+                raise ValueError(
+                    f"The portal origin {origin!r} is on a different site "
+                    f"({portal_site}) from this API ({', '.join(sorted(api_sites))}), "
+                    f"so the browser will not send a SameSite="
+                    f"{self.COOKIE_SAMESITE} session cookie to it. Sign-in "
+                    "would appear to work and every request after it would be "
+                    "anonymous. Either serve this API through the portal's "
+                    "own origin - a rewrite of /api to this service keeps the "
+                    "cookie first-party - and set PORTAL_PROXIES_API=true to "
+                    "say so; or set COOKIE_SAMESITE=none with "
+                    "COOKIE_SECURE=true, which Safari and Firefox block as a "
+                    "third-party cookie."
+                )
 
         return self
 

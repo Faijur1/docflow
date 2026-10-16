@@ -474,3 +474,164 @@ def test_the_production_fixture_still_starts() -> None:
     fixture describing a deployment that would have started and then failed.
     """
     assert Settings(**PRODUCTION).is_production
+
+
+# -----------------------------------------------------------------------------
+# Whether the session cookie can reach the API at all
+# -----------------------------------------------------------------------------
+# The deployment this guards against: the portal on vercel.app, the API on
+# onrender.com. Each half is configured correctly on its own and nothing else
+# here objects - but a browser will not attach a SameSite=Strict cookie to a
+# request aimed at a different site, so sign-in appears to work and every
+# request after it arrives anonymous. The user sees a login that bounces them
+# straight back to the login page, with nothing wrong in any log.
+
+SPLIT_SITES = dict(
+    PRODUCTION,
+    ALLOWED_HOSTS=["docflow-api.onrender.com"],
+    BACKEND_CORS_ORIGINS=["https://docflow-portal.vercel.app"],
+    CONSENT_PORTAL_URL="https://docflow-portal.vercel.app/consent",
+    PASSWORD_RESET_URL="https://docflow-portal.vercel.app/reset-password",
+    INVITE_PORTAL_URL="https://docflow-portal.vercel.app/invite",
+)
+
+
+def test_a_portal_on_another_site_is_refused_at_boot() -> None:
+    with pytest.raises(ValidationError) as caught:
+        Settings(**SPLIT_SITES)
+
+    message = str(caught.value)
+    assert "different site" in message
+    # The message has to name both ways out, or it just blocks the deploy.
+    assert "rewrite" in message
+    assert "COOKIE_SAMESITE=none" in message
+
+
+def test_the_same_site_deployment_still_starts() -> None:
+    """api.x and portal.x are one site, so Strict is delivered normally."""
+    settings = Settings(**PRODUCTION)
+
+    assert settings.COOKIE_SAMESITE == "strict"
+
+
+def test_a_subdomain_split_is_not_treated_as_cross_site() -> None:
+    settings = Settings(
+        **dict(
+            PRODUCTION,
+            ALLOWED_HOSTS=["api.docflow.example"],
+            BACKEND_CORS_ORIGINS=["https://app.docflow.example"],
+            CONSENT_PORTAL_URL="https://app.docflow.example/consent",
+            PASSWORD_RESET_URL="https://app.docflow.example/reset-password",
+            INVITE_PORTAL_URL="https://app.docflow.example/invite",
+        )
+    )
+
+    assert settings.ALLOWED_HOSTS == ["api.docflow.example"]
+
+
+def test_the_split_is_allowed_when_the_portal_proxies_the_api() -> None:
+    """The deployment the notes actually recommend.
+
+    With the portal rewriting /api to this service, the browser only ever
+    talks to the portal - so the cookie is first-party and Strict is right,
+    however far apart the two deployments are. The guard cannot see how
+    requests reach it, so this is declared rather than detected.
+
+    Worth a test of its own because the first version of the guard refused
+    this exact configuration: it compared the two hostnames, found them on
+    different sites, and blocked the deployment it was written to support.
+    """
+    settings = Settings(**dict(SPLIT_SITES, PORTAL_PROXIES_API=True))
+
+    assert settings.PORTAL_PROXIES_API is True
+    assert settings.COOKIE_SAMESITE == "strict"
+
+
+def test_the_guard_names_the_proxy_setting() -> None:
+    with pytest.raises(ValidationError) as caught:
+        Settings(**SPLIT_SITES)
+
+    assert "PORTAL_PROXIES_API=true" in str(caught.value)
+
+
+def test_the_split_is_allowed_when_samesite_is_none() -> None:
+    """A deliberate choice, with a cost the operator then owns: Safari and
+    Firefox block it as a third-party cookie."""
+    settings = Settings(**dict(SPLIT_SITES, COOKIE_SAMESITE="none"))
+
+    assert settings.COOKIE_SAMESITE == "none"
+
+
+def test_samesite_none_without_secure_is_refused() -> None:
+    """A browser discards the combination, so it delivers nothing.
+
+    Checked in DEVELOPMENT, not production: production already refuses
+    COOKIE_SECURE=False on its own, so a production case here passed on the
+    other validator's message and could not tell the two apart. A sabotage
+    removing this check entirely left the test green.
+    """
+    with pytest.raises(ValidationError) as caught:
+        Settings(**dict(BASE, COOKIE_SAMESITE="none", COOKIE_SECURE=False))
+
+    assert "SameSite=None cookie that is not Secure" in str(caught.value)
+
+
+def test_samesite_none_with_secure_is_fine_in_development() -> None:
+    settings = Settings(**dict(BASE, COOKIE_SAMESITE="none", COOKIE_SECURE=True))
+
+    assert settings.COOKIE_SAMESITE == "none"
+
+
+def test_an_unknown_samesite_value_is_refused() -> None:
+    with pytest.raises(ValidationError):
+        Settings(**dict(PRODUCTION, COOKIE_SAMESITE="sometimes"))
+
+
+def test_development_is_left_alone() -> None:
+    """A policy that makes local work painful gets disabled, and then protects
+    nothing. Locally the portal is on localhost and the API is too."""
+    settings = Settings(**BASE)
+
+    assert settings.COOKIE_SAMESITE == "strict"
+    assert settings.BACKEND_CORS_ORIGINS == ["http://localhost:3000"]
+
+
+def test_a_cross_site_development_config_is_still_allowed() -> None:
+    """The same shape production refuses, outside production.
+
+    The case above has no ALLOWED_HOSTS, so the guard returns early and the
+    test cannot tell "skipped because development" from "skipped because
+    there was nothing to compare" - a sabotage that made the guard run in
+    every environment passed it. This one sets the hosts, so only the
+    environment check can be what lets it through.
+    """
+    settings = Settings(
+        **dict(
+            BASE,
+            ALLOWED_HOSTS=["docflow-api.onrender.com"],
+            BACKEND_CORS_ORIGINS=["https://docflow-portal.vercel.app"],
+        )
+    )
+
+    assert settings.ALLOWED_HOSTS == ["docflow-api.onrender.com"]
+
+
+def test_the_cookie_carries_the_configured_samesite(monkeypatch) -> None:
+    """The setting has to reach the Set-Cookie header, or it is decoration."""
+    from app.core import sessions
+
+    monkeypatch.setattr(sessions.settings, "COOKIE_SAMESITE", "none")
+    monkeypatch.setattr(sessions.settings, "COOKIE_SECURE", True)
+
+    attrs = sessions.cookie_settings("company_user")
+
+    assert attrs["samesite"] == "none"
+    assert attrs["secure"] is True
+
+
+def test_the_cookie_is_strict_by_default(monkeypatch) -> None:
+    from app.core import sessions
+
+    monkeypatch.setattr(sessions.settings, "COOKIE_SAMESITE", "strict")
+
+    assert sessions.cookie_settings("company_user")["samesite"] == "strict"

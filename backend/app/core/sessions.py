@@ -155,8 +155,14 @@ def cookie_settings(kind: SessionKind) -> dict:
     """Attributes for the session cookie.
 
     HttpOnly so script cannot read it, Secure so it never crosses plain HTTP,
-    SameSite=Strict so the browser will not attach it to a cross-site request,
-    and Path scoped so it is not sent to unrelated routes.
+    SameSite from configuration - Strict by default, so the browser will not
+    attach it to a cross-site request - and Path scoped so it is not sent to
+    unrelated routes.
+
+    SameSite is configurable because it decides whether a deployment works at
+    all: a portal and an API on different sites need 'none', and Settings
+    refuses to start in that shape without it rather than letting every
+    request after sign-in arrive anonymous.
     """
     minutes = (
         settings.ADMIN_SESSION_EXPIRE_MINUTES
@@ -166,7 +172,7 @@ def cookie_settings(kind: SessionKind) -> dict:
     attrs = {
         "httponly": True,
         "secure": settings.COOKIE_SECURE,
-        "samesite": "strict",
+        "samesite": settings.COOKIE_SAMESITE,
         "max_age": minutes * 60,
         "path": "/",
     }
