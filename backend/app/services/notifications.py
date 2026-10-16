@@ -303,6 +303,27 @@ class ResendNotificationSender:
     # --- transport ---------------------------------------------------------
 
     def _send(self, to: str, content, *, purpose: str) -> None:
+        # ENFORCED HERE, at the single point every message passes through.
+        #
+        # When the deployment has declared one permitted recipient, delivery
+        # to anybody else is refused before the request is made. The provider
+        # would refuse it anyway when the shared sender is in use - this gets
+        # there first, says so in our own words, and does not depend on the
+        # provider's behaviour staying the same.
+        allowed = settings.UNSAFE_STAGING_EMAIL_RECIPIENT.strip().lower()
+        if allowed and to.strip().lower() != allowed:
+            logger.error(
+                "Refusing to deliver %s to %s: this deployment restricts mail "
+                "to one address (UNSAFE_STAGING_EMAIL_RECIPIENT)",
+                purpose,
+                mask_email(to),
+            )
+            raise NotificationError(
+                "This deployment can only send email to its configured "
+                "address.",
+                permanent=True,
+            )
+
         payload = {
             "from": self._from,
             "to": [to],

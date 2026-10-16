@@ -23,7 +23,40 @@ from app.core.security_headers import SecurityHeadersMiddleware
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_logging(debug=settings.DEBUG)
+    _warn_about_degraded_email()
     yield
+
+
+def _warn_about_degraded_email() -> None:
+    """Say so, on every start, when mail is restricted to one address.
+
+    Logged here rather than in Settings because validators run at import,
+    before logging is configured - a warning raised there would go nowhere.
+
+    Every start, not once: a deployment that has been running for a month is
+    exactly the one whose operator has forgotten, and the startup log is
+    where somebody looks when email "stops working" for a colleague who was
+    never going to receive anything.
+
+    The address is masked. It is still somebody's address, and the rule
+    against personal data in logs does not have an exception for the
+    operator's own.
+    """
+    allowed = settings.UNSAFE_STAGING_EMAIL_RECIPIENT.strip()
+    if not allowed:
+        return
+
+    from app.core.hashing import normalize_email
+    from app.services.notifications import mask_email
+
+    logging.getLogger(__name__).warning(
+        "EMAIL IS RESTRICTED: this deployment will deliver mail ONLY to %s "
+        "and will refuse every other recipient. Consent requests, invitations "
+        "and password resets to anybody else will fail. This is "
+        "UNSAFE_STAGING_EMAIL_RECIPIENT; clear it and verify a sending domain "
+        "before anyone else uses this deployment.",
+        mask_email(normalize_email(allowed)),
+    )
 
 
 def create_app() -> FastAPI:

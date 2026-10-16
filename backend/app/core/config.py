@@ -76,6 +76,33 @@ class Settings(BaseSettings):
     # Resend's shared test sender works with no domain verification, but can
     # only deliver to the address that owns the Resend account. Replace with an
     # address on a verified domain before any real employee is involved.
+    # ONE address that mail may be delivered to, which also permits the
+    # provider's shared sender.
+    #
+    # WHAT THIS IS FOR
+    # A deployment that has no verified domain yet cannot send mail at all:
+    # the shared sender (onboarding@resend.dev) delivers only to the address
+    # that owns the provider account, so EMAIL_FROM on that domain is refused
+    # in production - every consent request to an employee would fail while
+    # the platform looked healthy. Consent gates every transfer, so that is
+    # the whole product down, reporting a glitch.
+    #
+    # Setting this to your own address says: this deployment is for me, mail
+    # is expected to reach nobody else, and the shared sender is therefore
+    # acceptable. It does not merely permit that - it ENFORCES it. Delivery
+    # to any other address is refused by us, before the request is made, with
+    # a reason in the log. The limitation that makes the shared sender safe
+    # stops depending on the provider happening to reject the rest.
+    #
+    # WHY IT IS NOT A BOOLEAN
+    # A flag reading `true` is one copied line away from a real deployment,
+    # and the consequence there is silent. An address is a statement about a
+    # specific person's inbox: nobody sets it by accident, and if it ever did
+    # appear in a real deployment, mail would stop for everyone loudly and
+    # immediately rather than quietly and later.
+    #
+    # Leave it EMPTY for any deployment that serves anybody but you.
+    UNSAFE_STAGING_EMAIL_RECIPIENT: str = ""
     EMAIL_FROM: str = "onboarding@resend.dev"
     EMAIL_FROM_NAME: str = "DocFlow"
     EMAIL_TIMEOUT_SECONDS: float = Field(default=10.0, ge=1.0, le=60.0)
@@ -406,6 +433,13 @@ class Settings(BaseSettings):
         if domain in _UNVERIFIABLE_SENDER_DOMAINS or domain.endswith(
             tuple(f".{d}" for d in _UNVERIFIABLE_SENDER_DOMAINS)
         ):
+            if self.UNSAFE_STAGING_EMAIL_RECIPIENT:
+                # Permitted, because delivery is restricted to the one
+                # address that the shared sender can actually reach. The
+                # fault this guard exists to prevent - mail silently failing
+                # for everybody else - cannot occur when nobody else is a
+                # recipient.
+                return
             raise ValueError(
                 f"EMAIL_FROM is {address!r}, which is a shared testing sender. "
                 "It delivers only to the address that owns the provider account, "
@@ -420,6 +454,35 @@ class Settings(BaseSettings):
                 "receive or send mail. Use an address on a domain you have "
                 "verified with your email provider."
             )
+
+    @model_validator(mode="after")
+    def _validate_staging_recipient(self) -> "Settings":
+        """Check the shape of the opt-in, and refuse it where it makes no sense.
+
+        A malformed value would silently fail to match any recipient, turning
+        "mail goes only to me" into "mail goes nowhere" - which is the failure
+        this setting exists to avoid, arrived at from the other direction.
+        """
+        value = self.UNSAFE_STAGING_EMAIL_RECIPIENT.strip()
+        if not value:
+            return self
+
+        if "@" not in value or value != value.strip() or " " in value:
+            raise ValueError(
+                "UNSAFE_STAGING_EMAIL_RECIPIENT must be a single email "
+                f"address; got {value!r}. Leave it empty for any deployment "
+                "that serves anybody but you."
+            )
+
+        if self.EMAIL_PROVIDER != "resend":
+            raise ValueError(
+                "UNSAFE_STAGING_EMAIL_RECIPIENT only means anything with "
+                "EMAIL_PROVIDER='resend'. The logging sender delivers nothing "
+                "and writes OTPs to the log, so restricting its recipient "
+                "protects no one."
+            )
+
+        return self
 
     @model_validator(mode="after")
     def _validate_document_custody(self) -> "Settings":

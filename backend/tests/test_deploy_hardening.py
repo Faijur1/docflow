@@ -635,3 +635,210 @@ def test_the_cookie_is_strict_by_default(monkeypatch) -> None:
     monkeypatch.setattr(sessions.settings, "COOKIE_SAMESITE", "strict")
 
     assert sessions.cookie_settings("company_user")["samesite"] == "strict"
+
+
+# -----------------------------------------------------------------------------
+# The one permitted recipient
+# -----------------------------------------------------------------------------
+# A deployment with no verified sending domain cannot send mail at all: the
+# provider's shared sender reaches only the account owner, so EMAIL_FROM on
+# that domain is refused in production - every consent request would fail
+# while the platform looked healthy.
+#
+# Naming one recipient says "this deployment is for me alone" and ENFORCES it:
+# delivery to anybody else is refused by us, before the request, with a
+# reason. The limitation that makes the shared sender tolerable stops
+# depending on the provider happening to reject the rest.
+
+SHARED_SENDER = dict(
+    PRODUCTION,
+    PORTAL_PROXIES_API=True,
+    EMAIL_FROM="onboarding@resend.dev",
+)
+
+
+class _Accepted:
+    """What the provider returns on a successful send."""
+
+    status_code = 200
+
+    @staticmethod
+    def json() -> dict:
+        return {"id": "msg_1"}
+
+
+def _sender_recording_sends(monkeypatch, allowed: str):
+    """A Resend sender whose HTTP call is captured rather than made."""
+    from app.services import notifications
+
+    monkeypatch.setattr(
+        notifications.settings, "UNSAFE_STAGING_EMAIL_RECIPIENT", allowed
+    )
+    sender = notifications.ResendNotificationSender(api_key="test-key")
+    sent: list[dict] = []
+
+    def _post(payload: dict, headers: dict):
+        sent.append(payload)
+        return _Accepted()
+
+    monkeypatch.setattr(sender, "_post", _post)
+    return sender, sent
+
+
+def test_the_shared_sender_is_still_refused_by_default() -> None:
+    """Nothing about this change weakens the default."""
+    with pytest.raises(ValidationError) as caught:
+        Settings(**SHARED_SENDER)
+
+    assert "shared testing sender" in str(caught.value)
+
+
+def test_naming_one_recipient_permits_the_shared_sender() -> None:
+    settings = Settings(
+        **dict(SHARED_SENDER, UNSAFE_STAGING_EMAIL_RECIPIENT="me@example.com")
+    )
+
+    assert settings.EMAIL_FROM == "onboarding@resend.dev"
+    assert settings.UNSAFE_STAGING_EMAIL_RECIPIENT == "me@example.com"
+
+
+def test_a_reserved_sender_domain_is_refused_even_so() -> None:
+    """The opt-in narrows one check; it does not switch the guard off.
+
+    A reserved TLD cannot send or receive mail at all, which naming a
+    recipient does nothing to change.
+    """
+    with pytest.raises(ValidationError) as caught:
+        Settings(
+            **dict(
+                PRODUCTION,
+                PORTAL_PROXIES_API=True,
+                EMAIL_FROM="noreply@docflow.test",
+                UNSAFE_STAGING_EMAIL_RECIPIENT="me@example.com",
+            )
+        )
+
+    assert "reserved domain" in str(caught.value)
+
+
+def test_every_other_production_guard_still_applies() -> None:
+    """The deployment is still ENVIRONMENT=production, so the rest hold.
+
+    This is the point of doing it this way rather than ENVIRONMENT=staging,
+    which skips all of them - including the one that permits the logging
+    sender, and so writes OTPs to the log.
+    """
+    base = dict(SHARED_SENDER, UNSAFE_STAGING_EMAIL_RECIPIENT="me@example.com")
+
+    for broken, needle in (
+        (dict(base, COOKIE_SECURE=False), "COOKIE_SECURE"),
+        (dict(base, ALLOWED_HOSTS=[]), "ALLOWED_HOSTS"),
+        (dict(base, API_KEY_ENVIRONMENT="test"), "API_KEY_ENVIRONMENT"),
+        (dict(base, HSTS_MAX_AGE_SECONDS=0), "HSTS"),
+        (
+            dict(base, CONSENT_PORTAL_URL="http://localhost:3000/consent"),
+            "CONSENT_PORTAL_URL",
+        ),
+    ):
+        with pytest.raises(ValidationError) as caught:
+            Settings(**broken)
+        assert needle in str(caught.value)
+
+
+@pytest.mark.parametrize("value", ["not-an-address", "two addr@example.com"])
+def test_a_malformed_recipient_is_refused(value: str) -> None:
+    """A value matching no recipient turns "only me" into "nobody", which is
+    the same fault reached from the other side."""
+    with pytest.raises(ValidationError) as caught:
+        Settings(**dict(SHARED_SENDER, UNSAFE_STAGING_EMAIL_RECIPIENT=value))
+
+    assert "single email address" in str(caught.value)
+
+
+def test_it_is_refused_with_the_logging_sender() -> None:
+    """Restricting the recipient of a sender that delivers nothing, and writes
+    OTPs to the log, protects nobody."""
+    with pytest.raises(ValidationError) as caught:
+        Settings(
+            **dict(
+                BASE,
+                EMAIL_PROVIDER="logging",
+                UNSAFE_STAGING_EMAIL_RECIPIENT="me@example.com",
+            )
+        )
+
+    assert "logging sender" in str(caught.value)
+
+
+def test_the_sender_refuses_any_other_recipient(monkeypatch) -> None:
+    """The enforcement, not just the permission.
+
+    Without this the setting would only unlock the shared sender and leave
+    the restriction to the provider - the arrangement the original guard
+    called out as the worst shape a fault can take.
+    """
+    from app.services import notifications
+
+    sender, sent = _sender_recording_sends(monkeypatch, "me@example.com")
+
+    with pytest.raises(notifications.NotificationError) as caught:
+        sender.send_otp(
+            email="somebody.else@example.com", otp="123456", expires_in_minutes=10
+        )
+
+    assert caught.value.permanent is True
+    # Refused BEFORE the request, so nothing went anywhere.
+    assert sent == []
+
+
+def test_the_sender_still_delivers_to_the_named_address(monkeypatch) -> None:
+    sender, sent = _sender_recording_sends(monkeypatch, "me@example.com")
+
+    sender.send_otp(email="ME@example.com", otp="123456", expires_in_minutes=10)
+
+    # Case-insensitively: an address is not case sensitive in practice, and a
+    # deployment refusing "ME@" while allowing "me@" would be a puzzle rather
+    # than a protection.
+    assert len(sent) == 1
+    assert sent[0]["to"] == ["ME@example.com"]
+
+
+def test_unrestricted_deployments_are_unaffected(monkeypatch) -> None:
+    sender, sent = _sender_recording_sends(monkeypatch, "")
+
+    sender.send_otp(email="anyone@example.com", otp="123456", expires_in_minutes=10)
+
+    assert len(sent) == 1
+
+
+def test_the_restriction_is_announced_at_startup(monkeypatch, caplog) -> None:
+    """Every start, because the deployment that has been running a month is
+    the one whose operator has forgotten."""
+    import logging as _logging
+
+    from app import main as app_main
+
+    monkeypatch.setattr(
+        app_main.settings, "UNSAFE_STAGING_EMAIL_RECIPIENT", "me@example.com"
+    )
+
+    with caplog.at_level(_logging.WARNING):
+        app_main._warn_about_degraded_email()
+
+    assert "EMAIL IS RESTRICTED" in caplog.text
+    # Masked: still somebody's address, and the rule against personal data in
+    # logs has no exception for the operator's own.
+    assert "me@example.com" not in caplog.text
+
+
+def test_nothing_is_announced_when_unrestricted(monkeypatch, caplog) -> None:
+    import logging as _logging
+
+    from app import main as app_main
+
+    monkeypatch.setattr(app_main.settings, "UNSAFE_STAGING_EMAIL_RECIPIENT", "")
+
+    with caplog.at_level(_logging.WARNING):
+        app_main._warn_about_degraded_email()
+
+    assert "EMAIL IS RESTRICTED" not in caplog.text

@@ -101,7 +101,7 @@ wrong in a way that otherwise looks healthy.
 | `API_KEY_ENVIRONMENT` | | `live`. Otherwise keys are minted `dfk_test_`, which is what somebody reads to decide whether a leaked key matters. |
 | `EMAIL_PROVIDER` | | `resend`. See section 5. |
 | `RESEND_API_KEY` | **yes** | Required whenever the provider is `resend`. |
-| `EMAIL_FROM` | | A sender on a domain you have verified with Resend. `onboarding@resend.dev` is refused. |
+| `EMAIL_FROM` | | A sender on a domain you have verified with Resend. `onboarding@resend.dev` is refused — unless `UNSAFE_STAGING_EMAIL_RECIPIENT` is set, below. |
 | `CONSENT_PORTAL_URL` | | `https://<vercel-app>/consent` |
 | `PASSWORD_RESET_URL` | | `https://<vercel-app>/reset-password` |
 | `INVITE_PORTAL_URL` | | `https://<vercel-app>/invite` |
@@ -110,6 +110,39 @@ The three URLs above are refused in production if they are loopback or plain
 http. They are sent **to employees by email**, and nothing the operator clicks
 reveals that they point at a laptop — the request succeeds, the mail is
 delivered, and the recipient is the only person who sees a dead link.
+
+### A deployment with no sending domain
+
+Without a verified domain there is no sender that can deliver, and production
+refuses the shared one — correctly, because every consent request to an
+employee would fail while the service looked healthy.
+
+For a deployment that exists only for you, set:
+
+```
+UNSAFE_STAGING_EMAIL_RECIPIENT=your.own@address
+EMAIL_FROM=onboarding@resend.dev
+```
+
+That permits the shared sender **and enforces its limitation**: delivery to
+any other address is refused before the request is made, with a reason in the
+log. The thing that makes the shared sender tolerable stops depending on
+Resend happening to reject everyone else.
+
+It is an address, not a flag, on purpose — `true` is one copied line away from
+a real deployment and the consequence there is silent, whereas an address is a
+statement about one specific inbox. Every start logs a warning while it is
+set, because the deployment that has been running for a month is the one whose
+operator has forgotten.
+
+**Everything else still applies.** This is still `ENVIRONMENT=production`, so
+`COOKIE_SECURE`, `ALLOWED_HOSTS`, the employee-facing URLs, `live` API keys
+and HSTS are all still enforced. Do not reach for `ENVIRONMENT=staging`
+instead: every production guard is keyed on `ENVIRONMENT == "production"`, so
+staging switches off all of them at once — including the one that permits the
+logging sender, which writes OTPs to the log.
+
+Clear it and verify a domain before anyone else uses the deployment.
 
 ### Render — optional
 
@@ -215,6 +248,8 @@ All of them are boot errors naming the setting.
 | Refuses when | Set instead |
 | --- | --- |
 | `EMAIL_PROVIDER=logging` | `resend`. The logging sender **writes OTPs and invitation links to the log** and delivers nothing. It also refuses to be constructed in production as a second barrier. |
+| `UNSAFE_STAGING_EMAIL_RECIPIENT` set with `EMAIL_PROVIDER=logging` | One or the other. Restricting the recipient of a sender that delivers nothing, and logs the codes, protects nobody. |
+| `UNSAFE_STAGING_EMAIL_RECIPIENT` that is not one address | A single address. A value matching no recipient turns "only me" into "nobody". |
 | `EMAIL_PROVIDER=resend` with no `RESEND_API_KEY` | The key. Checked at boot, not at the first send — otherwise it surfaces with an employee waiting on a consent link. |
 | `EMAIL_FROM` on `resend.dev` or a reserved TLD | A sender on a domain verified with Resend. The shared sender only delivers to the Resend account owner, so everyone else silently receives nothing. |
 | `ALLOWED_HOSTS` empty or `*` | Your real hostname. A wildcard across a shared platform domain accepts every other tenant's hostname. |
